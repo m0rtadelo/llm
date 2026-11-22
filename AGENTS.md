@@ -13,8 +13,8 @@ Built and smoke-tested on macOS (server + menu bar app). Ready to deploy on Wind
   - macOS/Linux: `llm` shell script (activates `.venv`, runs `~/.config/llm/llm.py`)
 - **macOS extras**: `llm_tray.py` (rumps menu bar app), `llm.app` / `llm_service.app` bundles
 - **Config dir**: `~/.config/llm/` (macOS/Linux) or `%USERPROFILE%\.config\llm\` (Windows)
-  - `config.json` — server options (port, host, idle_timeout, load_timeout, llama_log_level, llama-server binary path). Set `host` to `"0.0.0.0"` to accept remote connections; `"127.0.0.1"` for local-only.
-  - `models.json` — array of model definitions, each with `name`, `path`, and `params` (llama.cpp CLI flags per model)
+  - `config.json` — server options (port, host, idle_timeout, load_timeout, llama_log_level, default `llama-server` binary and `llama-params`, plus named `engines` each with `server` and `params`). Set `host` to `"0.0.0.0"` to accept remote connections; `"127.0.0.1"` for local-only.
+  - `models.json` — array of model definitions, each with `name`, `path`, `params` (llama.cpp CLI flags per model), and an optional `engine` naming an entry from `config.json → engines` (falls back to the default engine)
 - **Port**: 11434
 - **Dependencies**: Python 3.10+, `pip install aiohttp`; macOS menu bar app also needs `rumps`
 
@@ -22,7 +22,7 @@ Built and smoke-tested on macOS (server + menu bar app). Ready to deploy on Wind
 
 Proxy server that manages the configured llama.cpp executable as a subprocess:
 
-1. Spawns the configured executable, `llama-params`, and model arguments (for example, `llama.exe serve -m <gguf> --host 127.0.0.1 --port <random>`) on first request for a model
+1. Spawns the configured engine (the model's `engine` or the default `llama-server`/`llama-params`), plus model arguments (for example, `llama.exe serve -m <gguf> --host 127.0.0.1 --port <random>`) on first request for a model
 2. Kills previous instance when switching models
 3. Idle timeout unloads model after N seconds of inactivity
 4. Streams requests/responses through to the child process

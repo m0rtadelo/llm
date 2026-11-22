@@ -1,6 +1,6 @@
 # llm
 
-A lightweight, Ollama- and OpenAI-compatible proxy server for [llama.cpp](https://github.com/ggml-org/llama.cpp). It exposes a single endpoint (default `http://localhost:11434`) that dynamically launches `llama-server` per model, swaps models on demand, and unloads them after an idle timeout.
+A lightweight, Ollama- and OpenAI-compatible proxy server for [llama.cpp](https://github.com/ggml-org/llama.cpp). It exposes a single endpoint (default `http://localhost:11434`) that dynamically launches a configurable engine per model, swaps models on demand, and unloads them after an idle timeout.
 
 Point any Ollama or OpenAI-compatible client (opencode, pi.dev, Continue, editors using `ollamaChat`, etc.) at it and switch between your local GGUF models without running a full Ollama installation.
 
@@ -8,11 +8,12 @@ Point any Ollama or OpenAI-compatible client (opencode, pi.dev, Continue, editor
 
 - **Ollama-compatible API** — `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/version`.
 - **OpenAI-compatible API** — `/v1/chat/completions`, `/v1/models`.
-- **On-demand model loading** — spawns `llama-server` on a random free port on first request for a model.
+- **On-demand model loading** — spawns the configured engine on a random free port on first request for a model.
 - **Automatic model swapping** — kills the previous instance when a different model is requested.
 - **Idle timeout** — unloads the active model after `idle_timeout` seconds of inactivity to free memory/VRAM.
 - **Streaming** — NDJSON streaming for Ollama endpoints, SSE passthrough for OpenAI.
 - **Per-model llama.cpp flags** — each model carries its own CLI parameters (context size, GPU layers, KV cache quant, flash attention, etc.).
+- **Per-model engine** — override the executable and fixed arguments for a specific model while keeping a global default.
 - **CORS enabled** — works from browser-based clients.
 - **Single file** — the whole server is [llm.py](llm.py); only dependency is `aiohttp`.
 
@@ -54,7 +55,8 @@ The server reads its configuration from `~/.config/llm/` on both platforms:
   "host": "0.0.0.0",
   "idle_timeout": 300,
   "load_timeout": 600,
-  "llama_log_level": "info"
+  "llama_log_level": "info",
+  "engines": {}
 }
 ```
 
@@ -65,12 +67,51 @@ The server reads its configuration from `~/.config/llm/` on both platforms:
 | `port` | Port the proxy listens on. Default `11434`. |
 | `host` | `0.0.0.0` to accept remote connections; `127.0.0.1` for local-only. |
 | `idle_timeout` | Seconds of inactivity before the active model is unloaded. `0` disables auto-unload. |
-| `load_timeout` | Seconds to wait for `llama-server` to report healthy after spawning. Default `600`. |
-| `llama_log_level` | Log level for `llama-server` stderr output: `info` (default), `debug`, `warning`, or `off` to silence it. |
+| `load_timeout` | Seconds to wait for the engine to report healthy after spawning. Default `600`. |
+| `llama_log_level` | Log level for engine stderr output: `info` (default), `debug`, `warning`, or `off` to silence it. |
+| `engines` | Named alternative engines. Each key is an engine name with a `server` executable and optional `params` array of strings. Models select one with `"engine"`. |
+
+#### Alternative engines
+
+Define additional engines in `config.json` and select them per model. A named engine replaces both `llama-server` and `llama-params` for that model:
+
+```json
+{
+  "llama-server": "llama-server",
+  "llama-params": [],
+  "port": 11434,
+  "host": "0.0.0.0",
+  "idle_timeout": 300,
+  "load_timeout": 600,
+  "llama_log_level": "info",
+  "engines": {
+    "llama.cpp-1": {
+      "server": "C:\\llama.cpp-1\\llama-server.exe",
+      "params": []
+    }
+  }
+}
+```
+
+Then reference the engine by name in `models.json`:
+
+```json
+{
+  "name": "deepseek-coder",
+  "path": "D:\\models\\deepseek-coder.gguf",
+  "engine": "llama.cpp-1",
+  "params": {
+    "ctx-size": 8192,
+    "n-gpu-layers": 50
+  }
+}
+```
+
+If `engine` is omitted, the global `llama-server` and `llama-params` are used. An unknown engine name fails the model load with a clear error. The engine must accept the llama.cpp server CLI (`-m`, `--host`, `--port`), because `llm` still appends those arguments plus the model's `params`.
 
 ### Configuration — `models.json`
 
-An array of model definitions. Each `params` entry is passed to `llama-server` as a CLI flag (keys are prefixed with `--` unless they already start with `-`; boolean `true` becomes a bare flag).
+An array of model definitions. Each `params` entry is passed to the selected engine as a CLI flag (keys are prefixed with `--` unless they already start with `-`; boolean `true` becomes a bare flag). An optional `engine` key selects a named engine defined in `config.json`; otherwise the default engine is used.
 
 ```json
 [
@@ -102,7 +143,7 @@ An array of model definitions. Each `params` entry is passed to `llama-server` a
 
 The `ctx-size` param is also reported to clients via `/api/show` as the model context length (fallback `4096`).
 
-Params are passed through verbatim, so they must exist in the `llama-server` build you run. If a flag was removed upstream, the process exits immediately and the proxy returns the child's own error. For example, recent llama.cpp builds replaced `--no-mmap` / `--mlock` with `--load-mode none|mlock|mmap|auto`.
+Params are passed through verbatim, so they must exist in the engine build you run. If a flag was removed upstream, the process exits immediately and the proxy returns the child's own error. For example, recent llama.cpp builds replaced `--no-mmap` / `--mlock` with `--load-mode none|mlock|mmap|auto`.
 
 ## Running
 
@@ -147,15 +188,15 @@ Both bundles prepend the llama.cpp build directory to `PATH` and activate the pr
 
 | Endpoint | Method | Notes |
 |---|---|---|
-| `/v1/chat/completions` | POST | Proxied to the upstream `llama-server`; streaming SSE passthrough. |
+| `/v1/chat/completions` | POST | Proxied to the upstream engine; streaming SSE passthrough. |
 | `/v1/models` | GET | Returns configured models in OpenAI list format. |
 
 ## How it works
 
-1. On the first request for a model, the proxy picks a random free port and spawns `llama-server -m <gguf> --host 127.0.0.1 --port <random>` with that model's params.
+1. On the first request for a model, the proxy picks a random free port and spawns the selected engine as `<engine> -m <gguf> --host 127.0.0.1 --port <random>` with that model's params. The engine is the model's `engine` entry when present, or the global `llama-server` otherwise.
 2. It waits for the upstream `/health` endpoint before forwarding the request, retrying while the model reports `loading`.
 3. Requests are translated between the Ollama and OpenAI formats as needed and streamed back to the client.
-4. When a different model is requested, the current `llama-server` process is terminated before the new one starts.
+4. When a different model is requested, the current engine process is terminated before the new one starts.
 5. After `idle_timeout` seconds with no active requests, the running model is unloaded.
 
 ## opencode integration

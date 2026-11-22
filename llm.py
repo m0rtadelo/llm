@@ -34,6 +34,7 @@ DEFAULT_CONFIG = {
     "idle_timeout": 300,
     "load_timeout": 600,
     "llama_log_level": "info",
+    "engines": {},
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -186,7 +187,13 @@ class ModelProcess:
             await self._stop_locked()
             port = find_free_port()
             cmd = self._build_cmd(model, port)
-            logger.info("Spawning %s on port %d", model_name, port)
+            engine_label = model.get("engine") or "llama-server"
+            logger.info(
+                "Spawning %s with engine %s on port %d",
+                model_name,
+                engine_label,
+                port,
+            )
             logger.debug("Command: %s", " ".join(cmd))
 
             try:
@@ -197,20 +204,22 @@ class ModelProcess:
                     stderr=asyncio.subprocess.PIPE,
                 )
             except FileNotFoundError as exc:
-                raise RuntimeError(
-                    f"'{cmd[0]}' not found; check \"llama-server\" in config.json"
-                ) from exc
+                if model.get("engine"):
+                    hint = f'"engines"."{engine_label}"."server" in config.json'
+                else:
+                    hint = '"llama-server" in config.json'
+                raise RuntimeError(f"'{cmd[0]}' not found; check {hint}") from exc
             except OSError as exc:
                 raise RuntimeError(f"failed to start '{cmd[0]}': {exc}") from exc
 
-            # Drain stderr from the very first moment: llama-server writes a lot
+            # Drain stderr from the very first moment: the engine writes a lot
             # of output while loading and blocks if the pipe buffer fills up.
             tail = collections.deque(maxlen=40)
             self._stderr_task = asyncio.create_task(
-                self._drain_stderr(self._process, tail)
+                self._drain_stderr(self._process, tail, engine_label)
             )
             try:
-                await self._wait_ready(port, self._process, tail)
+                await self._wait_ready(port, self._process, tail, engine_label)
             except BaseException:
                 await self._stop_locked()
                 raise
@@ -224,15 +233,10 @@ class ModelProcess:
         return self._process is not None and self._process.returncode is None
 
     def _build_cmd(self, model, port):
-        binary = self.config["llama-server"]
-        llama_params = self.config.get("llama-params", [])
-        if not isinstance(llama_params, list) or not all(
-            isinstance(param, str) for param in llama_params
-        ):
-            raise ValueError('"llama-params" must be an array of strings')
+        binary, engine_params = self._resolve_engine(model)
         cmd = [
             binary,
-            *llama_params,
+            *engine_params,
             "-m",
             model["path"],
             "--host",
@@ -249,8 +253,54 @@ class ModelProcess:
                 cmd.extend([flag, str(value)])
         return cmd
 
-    async def _wait_ready(self, port, proc, tail):
-        """Wait until llama-server reports healthy.
+    def _resolve_engine(self, model):
+        """Return the executable and fixed arguments for a model.
+
+        A model may reference a named engine from config.json's "engines"
+        object. Without an "engine" key, the global "llama-server" and
+        "llama-params" settings are used.
+        """
+        engine_name = model.get("engine")
+        if engine_name is None:
+            binary = self.config["llama-server"]
+            params = self.config.get("llama-params", [])
+            self._validate_engine_params(params, '"llama-params"')
+            return binary, params
+
+        if not isinstance(engine_name, str) or not engine_name:
+            raise ValueError('"engine" must be a non-empty string')
+
+        engines = self.config.get("engines", {})
+        if not isinstance(engines, dict):
+            raise ValueError('"engines" must be an object')
+
+        engine = engines.get(engine_name)
+        if not isinstance(engine, dict):
+            raise ValueError(
+                f'unknown engine "{engine_name}"; define it in "engines" in config.json'
+            )
+
+        binary = engine.get("server")
+        if not isinstance(binary, str) or not binary:
+            raise ValueError(
+                f'engine "{engine_name}" must define a non-empty "server" string'
+            )
+
+        params = engine.get("params", [])
+        self._validate_engine_params(
+            params, f'"engines"."{engine_name}"."params"'
+        )
+        return binary, params
+
+    @staticmethod
+    def _validate_engine_params(params, label):
+        if not isinstance(params, list) or not all(
+            isinstance(param, str) for param in params
+        ):
+            raise ValueError(f"{label} must be an array of strings")
+
+    async def _wait_ready(self, port, proc, tail, label):
+        """Wait until the engine reports healthy.
 
         Fails fast with the child's own output when it dies (bad flag, missing
         model file, OOM, ...) instead of polling a dead process until timeout.
@@ -265,8 +315,8 @@ class ModelProcess:
                 if proc.returncode is not None:
                     await self._await_stderr_drain()
                     raise RuntimeError(
-                        f"llama-server exited with code {proc.returncode}: "
-                        f"{self._tail_text(tail)}"
+                        f"{label} exited with code {proc.returncode}: "
+                        f"{self._tail_text(tail, label)}"
                     )
                 try:
                     async with sess.get(
@@ -284,13 +334,13 @@ class ModelProcess:
         await self._await_stderr_drain()
         raise TimeoutError(
             f"model not ready after {timeout}s ({last_error}); "
-            f"{self._tail_text(tail)}"
+            f"{self._tail_text(tail, label)}"
         )
 
     @staticmethod
-    def _tail_text(tail):
+    def _tail_text(tail, label):
         lines = [line for line in tail if line][-8:]
-        return " | ".join(lines) if lines else "no output from llama-server"
+        return " | ".join(lines) if lines else f"no output from {label}"
 
     async def _await_stderr_drain(self, wait=1.0):
         task = self._stderr_task
@@ -405,11 +455,11 @@ class ModelProcess:
                 timeout, lambda: asyncio.create_task(self.stop())
             )
 
-    async def _drain_stderr(self, proc, tail):
+    async def _drain_stderr(self, proc, tail, label):
         pipe = proc.stderr
         if not pipe:
             return
-        # llama.cpp logs to stderr; show it at INFO by default so it is visible
+        # Engines log to stderr; show it at INFO by default so it is visible
         # without --verbose. Set "llama_log_level" in config.json to change it.
         level = self._child_log_level()
         try:
@@ -421,7 +471,7 @@ class ModelProcess:
                 if not text:
                     continue
                 tail.append(text)
-                logger.log(level, "[llama-server] %s", text)
+                logger.log(level, "[%s] %s", label, text)
         except (asyncio.CancelledError, Exception):
             pass
         finally:
