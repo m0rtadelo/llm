@@ -1,2 +1,3 @@
 @echo off
-python "%USERPROFILE%\.config\llm\llm.py" %*
+@REM python "%USERPROFILE%\.config\llm\llm.py" %*
+python C:\Root\src\llm\llm.py %*

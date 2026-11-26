@@ -15,6 +15,7 @@ import os
 import re
 import signal
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -38,6 +39,27 @@ DEFAULT_CONFIG = {
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+# Engine "type" values accepted in config.json. "llamacpp" is the default so
+# existing configurations keep working without a "type" key.
+_ENGINE_TYPE_ALIASES = {
+    "llamacpp": "llamacpp",
+    "llama.cpp": "llamacpp",
+    "llama-cpp": "llamacpp",
+    "basalt": "basalt",
+}
+
+# Options that llm sets itself when it launches Basalt. Letting a model's
+# "params" override them would break model names or the proxy's connection.
+_BASALT_MANAGED_PARAMS = {
+    "model",
+    "config",
+    "alias",
+    "host",
+    "port",
+    "api-key",
+    "api-key-file",
+}
 
 
 def load_config():
@@ -95,15 +117,19 @@ def _upstream_timing(data):
 
 
 def openai_chunk_to_ollama(data):
-    choice = data.get("choices", [{}])[0]
+    choice = (data.get("choices") or [{}])[0]
     delta = choice.get("delta", {})
     finish = choice.get("finish_reason")
     content = delta.get("content", "")
     role = delta.get("role", "assistant")
     is_done = finish is not None
 
+    message = {"role": role, "content": content}
+    thinking = delta.get("reasoning_content") or delta.get("reasoning")
+    if thinking:
+        message["thinking"] = thinking
     out = {
-        "message": {"role": role, "content": content},
+        "message": message,
         "done": is_done,
     }
     if is_done:
@@ -113,14 +139,18 @@ def openai_chunk_to_ollama(data):
 
 
 def openai_full_to_ollama(data, model_name):
-    choice = data.get("choices", [{}])[0]
+    choice = (data.get("choices") or [{}])[0]
     msg = choice.get("message", {})
+    message = {
+        "role": msg.get("role", "assistant"),
+        "content": msg.get("content", ""),
+    }
+    thinking = msg.get("reasoning_content") or msg.get("reasoning")
+    if thinking:
+        message["thinking"] = thinking
     return {
         "model": model_name,
-        "message": {
-            "role": msg.get("role", "assistant"),
-            "content": msg.get("content", ""),
-        },
+        "message": message,
         "done": True,
         "done_reason": choice.get("finish_reason", "stop"),
         **_upstream_timing(data),
@@ -128,7 +158,7 @@ def openai_full_to_ollama(data, model_name):
 
 
 def openai_chunk_to_ollama_generate(data):
-    choice = data.get("choices", [{}])[0]
+    choice = (data.get("choices") or [{}])[0]
     delta = choice.get("delta", {})
     finish = choice.get("finish_reason")
     content = delta.get("content", "")
@@ -142,7 +172,7 @@ def openai_chunk_to_ollama_generate(data):
 
 
 def openai_full_to_ollama_generate(data, model_name):
-    choice = data.get("choices", [{}])[0]
+    choice = (data.get("choices") or [{}])[0]
     msg = choice.get("message", {})
     return {
         "model": model_name,
@@ -165,7 +195,7 @@ class ModelProcess:
         self._lock = asyncio.Lock()
         self._ready_event = asyncio.Event()
         self._active_requests = 0
-        self._stderr_task = None
+        self._log_task = None
 
     def find_model(self, name):
         return self._model_index.get(name)
@@ -186,22 +216,32 @@ class ModelProcess:
 
             await self._stop_locked()
             port = find_free_port()
-            cmd = self._build_cmd(model, port)
+            cmd, engine_type = self._build_cmd(model, port)
             engine_label = model.get("engine") or "llama-server"
             logger.info(
-                "Spawning %s with engine %s on port %d",
+                "Spawning %s with engine %s (%s) on port %d",
                 model_name,
                 engine_label,
+                engine_type,
                 port,
             )
             logger.debug("Command: %s", " ".join(cmd))
+
+            # Basalt's launcher starts the Python server and the server starts
+            # the engine. A process group lets us stop the whole tree later.
+            spawn_kwargs = {}
+            if os.name == "nt":
+                spawn_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                spawn_kwargs["start_new_session"] = True
 
             try:
                 self._process = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    **spawn_kwargs,
                 )
             except FileNotFoundError as exc:
                 if model.get("engine"):
@@ -212,14 +252,18 @@ class ModelProcess:
             except OSError as exc:
                 raise RuntimeError(f"failed to start '{cmd[0]}': {exc}") from exc
 
-            # Drain stderr from the very first moment: the engine writes a lot
-            # of output while loading and blocks if the pipe buffer fills up.
+            # Drain output from the very first moment: the engine writes a lot
+            # while loading and blocks if the pipe buffer fills up. Basalt's
+            # Python server logs to stdout, llama.cpp logs to stderr; merging
+            # both into one pipe keeps the tail useful for error messages.
             tail = collections.deque(maxlen=40)
-            self._stderr_task = asyncio.create_task(
-                self._drain_stderr(self._process, tail, engine_label)
+            self._log_task = asyncio.create_task(
+                self._drain_output(self._process, tail, engine_label)
             )
             try:
-                await self._wait_ready(port, self._process, tail, engine_label)
+                await self._wait_ready(
+                    port, self._process, tail, engine_label, engine_type
+                )
             except BaseException:
                 await self._stop_locked()
                 raise
@@ -233,17 +277,34 @@ class ModelProcess:
         return self._process is not None and self._process.returncode is None
 
     def _build_cmd(self, model, port):
-        binary, engine_params = self._resolve_engine(model)
-        cmd = [
-            binary,
-            *engine_params,
-            "-m",
-            model["path"],
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-        ]
+        binary, engine_params, engine_type = self._resolve_engine(model)
+        host = "127.0.0.1"
+        if engine_type == "basalt":
+            self._validate_basalt_params(model.get("params", {}))
+            cmd = [
+                binary,
+                "serve",
+                *engine_params,
+                "--model",
+                model["path"],
+                "--alias",
+                model["name"],
+                "--host",
+                host,
+                "--port",
+                str(port),
+            ]
+        else:
+            cmd = [
+                binary,
+                *engine_params,
+                "-m",
+                model["path"],
+                "--host",
+                host,
+                "--port",
+                str(port),
+            ]
         for key, value in model.get("params", {}).items():
             flag = key if key.startswith("-") else f"--{key}"
             if isinstance(value, bool):
@@ -251,21 +312,22 @@ class ModelProcess:
                     cmd.append(flag)
             else:
                 cmd.extend([flag, str(value)])
-        return cmd
+        return cmd, engine_type
 
     def _resolve_engine(self, model):
-        """Return the executable and fixed arguments for a model.
+        """Return the executable, fixed arguments and type for a model.
 
         A model may reference a named engine from config.json's "engines"
         object. Without an "engine" key, the global "llama-server" and
-        "llama-params" settings are used.
+        "llama-params" settings are used. Named engines default to
+        "type": "llamacpp"; "type": "basalt" launches Basalt's server.
         """
         engine_name = model.get("engine")
         if engine_name is None:
             binary = self.config["llama-server"]
             params = self.config.get("llama-params", [])
             self._validate_engine_params(params, '"llama-params"')
-            return binary, params
+            return binary, params, "llamacpp"
 
         if not isinstance(engine_name, str) or not engine_name:
             raise ValueError('"engine" must be a non-empty string')
@@ -290,7 +352,41 @@ class ModelProcess:
         self._validate_engine_params(
             params, f'"engines"."{engine_name}"."params"'
         )
-        return binary, params
+
+        raw_type = str(engine.get("type", "llamacpp")).strip().lower()
+        engine_type = _ENGINE_TYPE_ALIASES.get(raw_type)
+        if engine_type is None:
+            raise ValueError(
+                f'engine "{engine_name}" has unknown "type" {engine.get("type")!r}; '
+                'use "llamacpp" or "basalt"'
+            )
+        if engine_type == "basalt":
+            self._validate_basalt_engine_params(
+                params, f'"engines"."{engine_name}"."params"'
+            )
+        return binary, params, engine_type
+
+    @staticmethod
+    def _validate_basalt_params(params):
+        for key in params:
+            name = key.lstrip("-").split("=", 1)[0]
+            if name in _BASALT_MANAGED_PARAMS:
+                raise ValueError(
+                    f'"{key}" is managed by llm for basalt models; '
+                    'remove it from "params"'
+                )
+
+    @staticmethod
+    def _validate_basalt_engine_params(params, label):
+        for param in params:
+            if not param.startswith("-"):
+                continue
+            name = param.lstrip("-").split("=", 1)[0]
+            if name in _BASALT_MANAGED_PARAMS:
+                raise ValueError(
+                    f'{label} must not contain "{param}"; '
+                    'llm sets model, alias, host and port itself'
+                )
 
     @staticmethod
     def _validate_engine_params(params, label):
@@ -299,11 +395,13 @@ class ModelProcess:
         ):
             raise ValueError(f"{label} must be an array of strings")
 
-    async def _wait_ready(self, port, proc, tail, label):
+    async def _wait_ready(self, port, proc, tail, label, engine_type="llamacpp"):
         """Wait until the engine reports healthy.
 
         Fails fast with the child's own output when it dies (bad flag, missing
         model file, OOM, ...) instead of polling a dead process until timeout.
+        Basalt answers /health while it is still loading, so its JSON is
+        checked for the loaded/loading flags.
         """
         timeout = self.config.get("load_timeout", 600)
         url = f"http://127.0.0.1:{port}/health"
@@ -313,7 +411,7 @@ class ModelProcess:
         async with aiohttp.ClientSession() as sess:
             while time.monotonic() < deadline:
                 if proc.returncode is not None:
-                    await self._await_stderr_drain()
+                    await self._await_log_drain()
                     raise RuntimeError(
                         f"{label} exited with code {proc.returncode}: "
                         f"{self._tail_text(tail, label)}"
@@ -323,27 +421,44 @@ class ModelProcess:
                         url, timeout=aiohttp.ClientTimeout(total=2)
                     ) as resp:
                         if resp.status == 200:
-                            logger.info("Model ready on port %d", port)
-                            return
-                        if resp.status != 503:
+                            if engine_type == "basalt":
+                                data = await self._basalt_health(resp)
+                                if data.get("loading"):
+                                    last_error = "loading"
+                                else:
+                                    logger.info("Model ready on port %d", port)
+                                    return
+                            else:
+                                logger.info("Model ready on port %d", port)
+                                return
+                        elif resp.status != 503:
                             last_error = f"HTTP {resp.status}"
                 except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                     last_error = exc
                 await asyncio.sleep(0.5)
 
-        await self._await_stderr_drain()
+        await self._await_log_drain()
         raise TimeoutError(
             f"model not ready after {timeout}s ({last_error}); "
             f"{self._tail_text(tail, label)}"
         )
 
     @staticmethod
+    async def _basalt_health(resp):
+        """Read Basalt's /health body without making a bad body fatal."""
+        try:
+            data = await resp.json(content_type=None)
+        except (ValueError, aiohttp.ContentTypeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
     def _tail_text(tail, label):
         lines = [line for line in tail if line][-8:]
         return " | ".join(lines) if lines else f"no output from {label}"
 
-    async def _await_stderr_drain(self, wait=1.0):
-        task = self._stderr_task
+    async def _await_log_drain(self, wait=1.0):
+        task = self._log_task
         if task is None or task.done():
             return
         try:
@@ -411,23 +526,58 @@ class ModelProcess:
             logger.info(
                 "Stopping model %s", self._current_model or f"pid {proc.pid}"
             )
-            proc.terminate()
+            await self._terminate_tree(proc)
+        if self._log_task is not None:
+            self._log_task.cancel()
             try:
-                await asyncio.wait_for(proc.wait(), timeout=10)
-            except asyncio.TimeoutError:
-                logger.warning("Killing unresponsive process")
-                proc.kill()
-                await proc.wait()
-        if self._stderr_task is not None:
-            self._stderr_task.cancel()
-            try:
-                await self._stderr_task
+                await self._log_task
             except (asyncio.CancelledError, Exception):
                 pass
-            self._stderr_task = None
+            self._log_task = None
         self._process = None
         self._port = None
         self._current_model = None
+
+    async def _terminate_tree(self, proc):
+        """Stop the engine and every child it spawned.
+
+        Basalt's launcher runs the Python server as a child, and the server
+        runs the engine as another child. Terminating only the launcher would
+        leave the server (and its VRAM) behind, so kill the whole tree.
+        """
+        if os.name == "nt":
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/F",
+                    "/T",
+                    "/PID",
+                    str(proc.pid),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await killer.wait()
+            except (FileNotFoundError, OSError):
+                proc.terminate()
+        else:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.terminate()
+
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=10)
+        except asyncio.TimeoutError:
+            logger.warning("Killing unresponsive process")
+            if os.name == "nt":
+                proc.kill()
+            else:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    proc.kill()
+            await proc.wait()
 
     def acquire(self):
         self._active_requests += 1
@@ -455,12 +605,14 @@ class ModelProcess:
                 timeout, lambda: asyncio.create_task(self.stop())
             )
 
-    async def _drain_stderr(self, proc, tail, label):
-        pipe = proc.stderr
+    async def _drain_output(self, proc, tail, label):
+        pipe = proc.stdout
         if not pipe:
             return
-        # Engines log to stderr; show it at INFO by default so it is visible
-        # without --verbose. Set "llama_log_level" in config.json to change it.
+        # Engines log to stderr; Basalt's Python server logs to stdout. Both
+        # are merged into stdout. Show them at INFO by default so they are
+        # visible without --verbose. Set "llama_log_level" in config.json to
+        # change the level.
         level = self._child_log_level()
         try:
             while True:
@@ -521,7 +673,19 @@ class Server:
         model = self.mp.find_model(model_name)
         if not model:
             return web.json_response({"error": f"model '{model_name}' not found"}, status=404)
-        ctx = model.get("params", {}).get("ctx-size", 4096)
+        params = model.get("params", {})
+        # llama.cpp uses ctx-size; Basalt uses max-context. A model may also
+        # declare context_length explicitly for engines with another spelling.
+        ctx = (
+            model.get("context_length")
+            or params.get("ctx-size")
+            or params.get("max-context")
+            or 4096
+        )
+        try:
+            ctx = int(ctx)
+        except (TypeError, ValueError):
+            ctx = 4096
         return web.json_response({
             "model_info": {"llama.context_length": ctx},
             "parameters": f"num_ctx {ctx}",
@@ -529,11 +693,13 @@ class Server:
         })
 
     async def _ensure(self, model_name):
+        if not self.mp.find_model(model_name):
+            logger.warning("Model '%s' is not configured", model_name)
+            return web.json_response(
+                {"error": f"unknown model: {model_name}"}, status=404
+            )
         try:
             return await self.mp.ensure_model(model_name)
-        except ValueError as exc:
-            logger.warning("Model '%s' is not configured: %s", model_name, exc)
-            return web.json_response({"error": str(exc)}, status=404)
         except Exception as exc:
             logger.error("Model '%s' failed to load: %s", model_name, exc)
             logger.debug("Load failure details", exc_info=True)
