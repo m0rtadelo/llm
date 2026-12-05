@@ -36,6 +36,10 @@ DEFAULT_CONFIG = {
     "load_timeout": 600,
     "llama_log_level": "info",
     "engines": {},
+    # HTTP request body limit in bytes. The aiohttp default (1 MiB) rejects
+    # chat requests carrying images, since base64-encoded images inflate the
+    # JSON body beyond that ceiling.
+    "max_body_size": 32 * 1024 * 1024,
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -47,6 +51,7 @@ _ENGINE_TYPE_ALIASES = {
     "llama.cpp": "llamacpp",
     "llama-cpp": "llamacpp",
     "basalt": "basalt",
+    "strata": "strata",
 }
 
 # Options that llm sets itself when it launches Basalt. Letting a model's
@@ -60,6 +65,19 @@ _BASALT_MANAGED_PARAMS = {
     "api-key",
     "api-key-file",
 }
+
+# Strata is started with `strata serve`. The profile/config that selects the
+# model belongs in the engine's "params"; host and port are set by llm.
+# A model's "params" are `strata serve` flags, so they must not repeat these.
+_STRATA_RESERVED_PARAMS = {
+    "host",
+    "port",
+    "profile",
+    "config",
+    "api-key",
+    "no-api-key",
+}
+_STRATA_SELECTION_PARAMS = {"profile", "config"}
 
 
 def load_config():
@@ -227,8 +245,8 @@ class ModelProcess:
             )
             logger.debug("Command: %s", " ".join(cmd))
 
-            # Basalt's launcher starts the Python server and the server starts
-            # the engine. A process group lets us stop the whole tree later.
+            # Basalt's launcher and Strata's server start the engine as a
+            # child. A process group lets us stop the whole tree later.
             spawn_kwargs = {}
             if os.name == "nt":
                 spawn_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -254,8 +272,9 @@ class ModelProcess:
 
             # Drain output from the very first moment: the engine writes a lot
             # while loading and blocks if the pipe buffer fills up. Basalt's
-            # Python server logs to stdout, llama.cpp logs to stderr; merging
-            # both into one pipe keeps the tail useful for error messages.
+            # and Strata's Python servers log to stdout, llama.cpp logs to
+            # stderr; merging both into one pipe keeps the tail useful for
+            # error messages.
             tail = collections.deque(maxlen=40)
             self._log_task = asyncio.create_task(
                 self._drain_output(self._process, tail, engine_label)
@@ -294,6 +313,19 @@ class ModelProcess:
                 "--port",
                 str(port),
             ]
+        elif engine_type == "strata":
+            self._validate_strata_params(model.get("params", {}))
+            # `strata serve` is the foreground form of Strata's server. The
+            # engine's params select the model with --profile or --config.
+            cmd = [
+                binary,
+                "serve",
+                *engine_params,
+                "--host",
+                host,
+                "--port",
+                str(port),
+            ]
         else:
             cmd = [
                 binary,
@@ -320,7 +352,8 @@ class ModelProcess:
         A model may reference a named engine from config.json's "engines"
         object. Without an "engine" key, the global "llama-server" and
         "llama-params" settings are used. Named engines default to
-        "type": "llamacpp"; "type": "basalt" launches Basalt's server.
+        "type": "llamacpp"; "type": "basalt" launches Basalt's server and
+        "type": "strata" launches Strata's foreground server.
         """
         engine_name = model.get("engine")
         if engine_name is None:
@@ -358,10 +391,14 @@ class ModelProcess:
         if engine_type is None:
             raise ValueError(
                 f'engine "{engine_name}" has unknown "type" {engine.get("type")!r}; '
-                'use "llamacpp" or "basalt"'
+                'use "llamacpp", "basalt" or "strata"'
             )
         if engine_type == "basalt":
             self._validate_basalt_engine_params(
+                params, f'"engines"."{engine_name}"."params"'
+            )
+        elif engine_type == "strata":
+            self._validate_strata_engine_params(
                 params, f'"engines"."{engine_name}"."params"'
             )
         return binary, params, engine_type
@@ -389,6 +426,37 @@ class ModelProcess:
                 )
 
     @staticmethod
+    def _validate_strata_params(params):
+        for key in params:
+            name = key.lstrip("-").split("=", 1)[0]
+            if name in _STRATA_RESERVED_PARAMS:
+                raise ValueError(
+                    f'"{key}" is reserved by llm for strata models; '
+                    'remove it from "params"'
+                )
+
+    @staticmethod
+    def _validate_strata_engine_params(params, label):
+        selected = set()
+        for param in params:
+            if not param.startswith("-"):
+                continue
+            name = param.lstrip("-").split("=", 1)[0]
+            if name in _STRATA_RESERVED_PARAMS - _STRATA_SELECTION_PARAMS:
+                raise ValueError(
+                    f'{label} must not contain "{param}"; '
+                    'llm sets host and port itself and the API key belongs '
+                    'in the Strata run config'
+                )
+            if name in _STRATA_SELECTION_PARAMS:
+                selected.add(name)
+        if not selected:
+            raise ValueError(
+                f'{label} must contain "--profile NAME" or "--config PATH" '
+                'to select the Strata model'
+            )
+
+    @staticmethod
     def _validate_engine_params(params, label):
         if not isinstance(params, list) or not all(
             isinstance(param, str) for param in params
@@ -400,8 +468,8 @@ class ModelProcess:
 
         Fails fast with the child's own output when it dies (bad flag, missing
         model file, OOM, ...) instead of polling a dead process until timeout.
-        Basalt answers /health while it is still loading, so its JSON is
-        checked for the loaded/loading flags.
+        Basalt and Strata answer /health while they are still loading, so
+        their JSON is checked for the loaded/loading flags.
         """
         timeout = self.config.get("load_timeout", 600)
         url = f"http://127.0.0.1:{port}/health"
@@ -421,9 +489,15 @@ class ModelProcess:
                         url, timeout=aiohttp.ClientTimeout(total=2)
                     ) as resp:
                         if resp.status == 200:
-                            if engine_type == "basalt":
-                                data = await self._basalt_health(resp)
-                                if data.get("loading"):
+                            if engine_type in ("basalt", "strata"):
+                                data = await self._health_json(resp)
+                                if engine_type == "basalt":
+                                    loading = bool(data.get("loading"))
+                                else:
+                                    # Strata: "loaded" is false until the
+                                    # engine has the model in memory.
+                                    loading = data.get("loaded") is False
+                                if loading:
                                     last_error = "loading"
                                 else:
                                     logger.info("Model ready on port %d", port)
@@ -444,8 +518,8 @@ class ModelProcess:
         )
 
     @staticmethod
-    async def _basalt_health(resp):
-        """Read Basalt's /health body without making a bad body fatal."""
+    async def _health_json(resp):
+        """Read an engine's /health body without making a bad body fatal."""
         try:
             data = await resp.json(content_type=None)
         except (ValueError, aiohttp.ContentTypeError):
@@ -541,9 +615,9 @@ class ModelProcess:
     async def _terminate_tree(self, proc):
         """Stop the engine and every child it spawned.
 
-        Basalt's launcher runs the Python server as a child, and the server
-        runs the engine as another child. Terminating only the launcher would
-        leave the server (and its VRAM) behind, so kill the whole tree.
+        Basalt's launcher and Strata's server run the engine as a child.
+        Terminating only the parent would leave the server (and its VRAM)
+        behind, so kill the whole tree.
         """
         if os.name == "nt":
             try:
@@ -609,10 +683,10 @@ class ModelProcess:
         pipe = proc.stdout
         if not pipe:
             return
-        # Engines log to stderr; Basalt's Python server logs to stdout. Both
-        # are merged into stdout. Show them at INFO by default so they are
-        # visible without --verbose. Set "llama_log_level" in config.json to
-        # change the level.
+        # Engines log to stderr; Basalt's and Strata's Python servers log to
+        # stdout. Both are merged into stdout. Show them at INFO by default so
+        # they are visible without --verbose. Set "llama_log_level" in
+        # config.json to change the level.
         level = self._child_log_level()
         try:
             while True:
@@ -674,12 +748,14 @@ class Server:
         if not model:
             return web.json_response({"error": f"model '{model_name}' not found"}, status=404)
         params = model.get("params", {})
-        # llama.cpp uses ctx-size; Basalt uses max-context. A model may also
-        # declare context_length explicitly for engines with another spelling.
+        # llama.cpp uses ctx-size; Basalt uses max-context. Strata keeps the
+        # context in its own run config, so use context_length for it. A model
+        # may also declare context_length explicitly for any engine.
         ctx = (
             model.get("context_length")
             or params.get("ctx-size")
             or params.get("max-context")
+            or params.get("max_context")
             or 4096
         )
         try:
@@ -917,7 +993,10 @@ async def error_middleware(request, handler):
 
 def create_app(config, models):
     sv = Server(config, models)
-    app = web.Application(middlewares=[cors_middleware, error_middleware])
+    app = web.Application(
+        middlewares=[cors_middleware, error_middleware],
+        client_max_size=config.get("max_body_size", DEFAULT_CONFIG["max_body_size"]),
+    )
     app.on_response_prepare.append(cors_headers)
     app.on_shutdown.append(lambda _: sv.mp.stop())
 

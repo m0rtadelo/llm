@@ -13,8 +13,8 @@ Built and smoke-tested on macOS (server + menu bar app). Ready to deploy on Wind
   - macOS/Linux: `llm` shell script (activates `.venv`, runs `~/.config/llm/llm.py`)
 - **macOS extras**: `llm_tray.py` (rumps menu bar app), `llm.app` / `llm_service.app` bundles
 - **Config dir**: `~/.config/llm/` (macOS/Linux) or `%USERPROFILE%\.config\llm\` (Windows)
-  - `config.json` — server options (port, host, idle_timeout, load_timeout, llama_log_level, default `llama-server` binary and `llama-params`, plus named `engines` each with `server`, optional `type` (`llamacpp` default or `basalt`) and `params`). Set `host` to `"0.0.0.0"` to accept remote connections; `"127.0.0.1"` for local-only.
-  - `models.json` — array of model definitions, each with `name`, `path`, `params` (engine CLI flags per model), optional `context_length` (reported by `/api/show`), and an optional `engine` naming an entry from `config.json → engines` (falls back to the default engine)
+  - `config.json` — server options (port, host, idle_timeout, load_timeout, llama_log_level, max_body_size, default `llama-server` binary and `llama-params`, plus named `engines` each with `server`, optional `type` (`llamacpp` default, `basalt` or `strata`) and `params`). Set `host` to `"0.0.0.0"` to accept remote connections; `"127.0.0.1"` for local-only.
+  - `models.json` — array of model definitions, each with `name`, `path` (optional for Strata models), `params` (engine CLI flags per model), optional `context_length` (reported by `/api/show`), and an optional `engine` naming an entry from `config.json → engines` (falls back to the default engine)
 - **Port**: 11434
 - **Dependencies**: Python 3.10+, `pip install aiohttp`; macOS menu bar app also needs `rumps`
 
@@ -22,7 +22,7 @@ Built and smoke-tested on macOS (server + menu bar app). Ready to deploy on Wind
 
 Proxy server that manages the configured inference engine as a subprocess:
 
-1. Spawns the configured engine (the model's `engine` or the default `llama-server`/`llama-params`) plus model arguments on first request for a model. `type: "llamacpp"` runs `<server> -m <path> --host 127.0.0.1 --port <random>`; `type: "basalt"` runs `<server> serve --model <pack> --alias <name> --host 127.0.0.1 --port <random>`.
+1. Spawns the configured engine (the model's `engine` or the default `llama-server`/`llama-params`) plus model arguments on first request for a model. `type: "llamacpp"` runs `<server> -m <path> --host 127.0.0.1 --port <random>`; `type: "basalt"` runs `<server> serve --model <pack> --alias <name> --host 127.0.0.1 --port <random>`; `type: "strata"` runs `<server> serve [params] --host 127.0.0.1 --port <random>`, where `params` must select the model with `--profile` or `--config`.
 2. Kills previous instance (and its child process tree) when switching models
 3. Idle timeout unloads model after N seconds of inactivity
 4. Streams requests/responses through to the child process
@@ -35,7 +35,7 @@ Proxy server that manages the configured inference engine as a subprocess:
 | `GET /v1/models` | OpenAI | Returns configured models |
 | `POST /api/chat` | Ollama | Streaming NDJSON: `{ message: { content }, done }` |
 | `POST /api/generate` | Ollama | Ollama generate endpoint |
-| `POST /api/show` | Ollama | Returns model info including context length. Respond with `{ model_info: { "llama.context_length": <ctx-size> }, parameters: "num_ctx <ctx-size>" }` using the model's `context_length`, then `params.ctx-size`, then `params.max-context`, or a fallback of 4096. Required by ollamaChat. |
+| `POST /api/show` | Ollama | Returns model info including context length. Respond with `{ model_info: { "llama.context_length": <ctx-size> }, parameters: "num_ctx <ctx-size>" }` using the model's `context_length`, then `params.ctx-size`, then `params.max-context`, then `params.max_context`, or a fallback of 4096. Required by ollamaChat. |
 | `GET /api/tags` | Ollama | Returns `{ models: [{ name, size? }] }` — names from model config, size from file when present |
 | `GET /api/version` | Ollama | Returns `{ version }` |
 

@@ -13,7 +13,7 @@ Point any Ollama or OpenAI-compatible client (opencode, pi.dev, Continue, editor
 - **Idle timeout** — unloads the active model after `idle_timeout` seconds of inactivity to free memory/VRAM.
 - **Streaming** — NDJSON streaming for Ollama endpoints, SSE passthrough for OpenAI.
 - **Per-model llama.cpp flags** — each model carries its own CLI parameters (context size, GPU layers, KV cache quant, flash attention, etc.).
-- **Per-model engine** — run llama.cpp for some models and Basalt for others, selected per model in `models.json` while keeping a global default.
+- **Per-model engine** — run llama.cpp for some models, Basalt for others, or Strata for others, selected per model in `models.json` while keeping a global default.
 - **CORS enabled** — works from browser-based clients.
 - **Single file** — the whole server is [llm.py](llm.py); only dependency is `aiohttp`.
 
@@ -24,6 +24,7 @@ Point any Ollama or OpenAI-compatible client (opencode, pi.dev, Continue, editor
 - A built `llama-server` binary (from llama.cpp) on `PATH` or referenced by full path in the config; alternatively, configure `llama.exe` with the `serve` subcommand
 - One or more GGUF model files
 - Optional: a Basalt installation (`basalt.exe` / `basalt`) for models that use the `basalt` engine. Basalt requires its own `.basalt` model packs and a supported GPU (Blackwell / CUDA 13 for the current releases).
+- Optional: a Strata installation (`strata` / `strata.exe`) for models that use the `strata` engine. `llm` runs `strata serve`, the foreground server, so Strata must have a saved profile or run config for the model.
 - macOS menu bar app only: `pip install rumps`
 
 ## Installation
@@ -57,7 +58,8 @@ The server reads its configuration from `~/.config/llm/` on both platforms:
   "idle_timeout": 300,
   "load_timeout": 600,
   "llama_log_level": "info",
-  "engines": {}
+  "engines": {},
+  "max_body_size": 33554432
 }
 ```
 
@@ -70,7 +72,8 @@ The server reads its configuration from `~/.config/llm/` on both platforms:
 | `idle_timeout` | Seconds of inactivity before the active model is unloaded. `0` disables auto-unload. |
 | `load_timeout` | Seconds to wait for the engine to report healthy after spawning. Default `600`. |
 | `llama_log_level` | Log level for engine stderr output: `info` (default), `debug`, `warning`, or `off` to silence it. |
-| `engines` | Named alternative engines. Each key is an engine name with a `server` executable, an optional `type` (`llamacpp` by default, or `basalt`), and optional `params` array of strings. Models select one with `"engine"`. |
+| `max_body_size` | Maximum HTTP request body size in bytes. Default `33554432` (32 MiB). Increase for image-to-text requests: images are sent base64-encoded, which inflates the JSON body by ~4/3, so 1-2 MB images need ~3-4 MB of headroom beyond the 1 MiB default. |
+| `engines` | Named alternative engines. Each key is an engine name with a `server` executable, an optional `type` (`llamacpp` by default, `basalt` or `strata`), and optional `params` array of strings. Models select one with `"engine"`. |
 
 #### Alternative engines
 
@@ -80,6 +83,7 @@ Define additional engines in `config.json` and select them per model. A named en
 |---|---|
 | `llamacpp` (default) | `<server> [params] -m <path> --host 127.0.0.1 --port <port> [model params]` |
 | `basalt` | `<server> serve [params] --model <path> --alias <name> --host 127.0.0.1 --port <port> [model params]` |
+| `strata` | `<server> serve [params] --host 127.0.0.1 --port <port> [model params]` — `params` must include `--profile NAME` or `--config PATH` |
 
 **llama.cpp engine**
 
@@ -158,17 +162,54 @@ Notes:
 - `llm` sets `--model`, `--alias`, `--host` and `--port` for Basalt. Do not put those, `--config`, `--api-key` or `--api-key-file` in the engine's or model's `params`.
 - `--alias` is set to the model's `name`, so pi/opencode use the same name that `/api/tags` and `/v1/models` list.
 - Basalt `params` are passed through as flags, for example `gpu`, `gpu-mode`, `max-context`, `kv`, `parallel`, `vision`.
-- `context_length` is metadata for `/api/show`. If omitted, `llm` falls back to `params.ctx-size`, then `params.max-context`, then `4096`.
+- `context_length` is metadata for `/api/show`. If omitted, `llm` falls back to `params.ctx-size`, then `params.max-context`, then `params.max_context`, then `4096`.
 - Basalt answers `/health` while it is still loading. `llm` reads the JSON `loading` flag and waits until it is false. Large packs can take a long time to load, so raise `load_timeout`.
 - Basalt's launcher starts the Python server and the engine as child processes. On Windows `llm` stops the whole tree with `taskkill /T`; on Linux/macOS it uses a process group. Switching models therefore does not leave the old engine holding VRAM.
 
-Strata is not a built-in `type`: `strata launch` starts a background server and returns, which does not fit this per-model spawn/stop model. If you run Strata yourself, point clients directly at its OpenAI endpoint.
+**Strata engine**
+
+Strata exposes an OpenAI-compatible server. `llm` uses `strata serve`, the foreground form. Do not use `strata launch`: it starts a background service and returns, so it does not fit `llm`'s per-model spawn/stop lifecycle.
+
+Create the Strata profile or run config once, then point an engine at it. `--profile` takes a saved profile name; `--config` takes a `strata-<model>.json` path:
+
+```json
+{
+  "engines": {
+    "strata-qwen": {
+      "server": "strata",
+      "type": "strata",
+      "params": ["--profile", "launch-qwen"]
+    }
+  }
+}
+```
+
+Then reference the engine from `models.json`. The Strata run config already contains the model path, so `path` is optional; when present it is only used for the size reported by `/api/tags`:
+
+```json
+{
+  "name": "qwen3.8-flash-next",
+  "engine": "strata-qwen",
+  "context_length": 262144
+}
+```
+
+Notes:
+
+- `llm` runs `<server> serve [engine params] --host 127.0.0.1 --port <port> [model params]`.
+- The engine's `params` must contain `--profile NAME` or `--config PATH`. Do not put `--host` or `--port` there; `llm` sets them.
+- A model's `params` are passed to `strata serve`, not to the Strata engine. Engine flags (context, KV cache, GPU, vision, etc.) belong in the Strata run config.
+- The Strata profile must be local and must not require an API key, because `llm` does not send one. Create it with `strata launch ... --access local --no-api-key` (then `strata launch --stop`) or set `"api_key": "none"` in the run config.
+- Set Strata's `idle_unload_s` to `0`; `llm` unloads the model by stopping the server after `idle_timeout`.
+- Strata answers `/health` while it is loading. `llm` reads the JSON `loaded` flag and waits until it is true. Large models can take a long time, so raise `load_timeout`.
+- If the Strata run config enables `strict_model`, use the same model name in `models.json` or add it to the config's `aliases`.
+- Strata's server runs the engine as a child. On Windows `llm` stops the whole tree with `taskkill /T`; on Linux/macOS it uses a process group, so switching models does not leave the old engine holding VRAM.
 
 If `engine` is omitted, the global `llama-server` and `llama-params` are used. An unknown engine name or type fails the model load with a clear error.
 
 ### Configuration — `models.json`
 
-An array of model definitions. Each `params` entry is passed to the selected engine as a CLI flag (keys are prefixed with `--` unless they already start with `-`; boolean `true` becomes a bare flag). An optional `engine` key selects a named engine defined in `config.json`; otherwise the default engine is used. An optional `context_length` sets the context window reported by `/api/show`; it is metadata only and is not passed to the engine.
+An array of model definitions. Each `params` entry is passed to the selected engine as a CLI flag (keys are prefixed with `--` unless they already start with `-`; boolean `true` becomes a bare flag). An optional `engine` key selects a named engine defined in `config.json`; otherwise the default engine is used. An optional `context_length` sets the context window reported by `/api/show`; it is metadata only and is not passed to the engine. For a Strata model, `path` is optional because the Strata profile or run config already names the model file.
 
 ```json
 [
@@ -250,8 +291,8 @@ Both bundles prepend the llama.cpp build directory to `PATH` and activate the pr
 
 ## How it works
 
-1. On the first request for a model, the proxy picks a random free port and spawns the selected engine. For `type: "llamacpp"` (the default) it runs `<engine> -m <gguf> --host 127.0.0.1 --port <random>`; for `type: "basalt"` it runs `<engine> serve --model <pack> --alias <name> --host 127.0.0.1 --port <random>`. The model's `params` are appended. The engine is the model's `engine` entry when present, or the global `llama-server` otherwise.
-2. It waits for the upstream `/health` endpoint before forwarding the request. For Basalt it also waits while the JSON reports `"loading": true`; llama.cpp reports `loading` with HTTP 503.
+1. On the first request for a model, the proxy picks a random free port and spawns the selected engine. For `type: "llamacpp"` (the default) it runs `<engine> -m <gguf> --host 127.0.0.1 --port <random>`; for `type: "basalt"` it runs `<engine> serve --model <pack> --alias <name> --host 127.0.0.1 --port <random>`; for `type: "strata"` it runs `<engine> serve [params] --host 127.0.0.1 --port <random>`, where `params` selects the Strata profile or run config. The model's `params` are appended. The engine is the model's `engine` entry when present, or the global `llama-server` otherwise.
+2. It waits for the upstream `/health` endpoint before forwarding the request. For Basalt it also waits while the JSON reports `"loading": true`; for Strata it waits while `"loaded": false`; llama.cpp reports `loading` with HTTP 503.
 3. Requests are translated between the Ollama and OpenAI formats as needed and streamed back to the client.
 4. When a different model is requested, the current engine process tree is terminated before the new one starts.
 5. After `idle_timeout` seconds with no active requests, the running model is unloaded.
