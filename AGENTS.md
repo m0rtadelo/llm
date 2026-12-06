@@ -14,7 +14,7 @@ Built and smoke-tested on macOS (server + menu bar app). Ready to deploy on Wind
 - **macOS extras**: `llm_tray.py` (rumps menu bar app), `llm.app` / `llm_service.app` bundles
 - **Config dir**: `~/.config/llm/` (macOS/Linux) or `%USERPROFILE%\.config\llm\` (Windows)
   - `config.json` — server options (port, host, idle_timeout, load_timeout, llama_log_level, max_body_size, default `llama-server` binary and `llama-params`, plus named `engines` each with `server`, optional `type` (`llamacpp` default, `basalt` or `strata`) and `params`). Set `host` to `"0.0.0.0"` to accept remote connections; `"127.0.0.1"` for local-only.
-  - `models.json` — array of model definitions, each with `name`, `path` (optional for Strata models), `params` (engine CLI flags per model), optional `context_length` (reported by `/api/show`), and an optional `engine` naming an entry from `config.json → engines` (falls back to the default engine)
+  - `models.json` — array of model definitions, each with `name`, `path` (optional for Strata models), `params` (engine CLI flags per model), optional `context_length` (reported by `/api/show`), optional `capabilities` (e.g. `["thinking", "vision"]`; otherwise inferred from `params` — `--mmproj`/`vision` for vision, `reasoning: "off"` disables thinking), and an optional `engine` naming an entry from `config.json → engines` (falls back to the default engine)
 - **Port**: 11434
 - **Dependencies**: Python 3.10+, `pip install aiohttp`; macOS menu bar app also needs `rumps`
 
@@ -33,7 +33,7 @@ Proxy server that manages the configured inference engine as a subprocess:
 |---|---|---|
 | `POST /v1/chat/completions` | OpenAI | For opencode, pi.dev, etc. |
 | `GET /v1/models` | OpenAI | Returns configured models |
-| `POST /api/chat` | Ollama | Streaming NDJSON: `{ message: { content }, done }` |
+| `POST /api/chat` | Ollama | Streaming NDJSON: `{ message: { content }, done }`. `think`, `chat_template_kwargs` and common `options` (temperature, top_p, top_k, min_p, seed, stop, num_predict) are forwarded to the engine. |
 | `POST /api/generate` | Ollama | Ollama generate endpoint |
 | `POST /api/show` | Ollama | Returns model info including context length. Respond with `{ model_info: { "llama.context_length": <ctx-size> }, parameters: "num_ctx <ctx-size>" }` using the model's `context_length`, then `params.ctx-size`, then `params.max-context`, then `params.max_context`, or a fallback of 4096. Required by ollamaChat. |
 | `GET /api/tags` | Ollama | Returns `{ models: [{ name, size? }] }` — names from model config, size from file when present |

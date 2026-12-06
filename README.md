@@ -209,7 +209,7 @@ If `engine` is omitted, the global `llama-server` and `llama-params` are used. A
 
 ### Configuration — `models.json`
 
-An array of model definitions. Each `params` entry is passed to the selected engine as a CLI flag (keys are prefixed with `--` unless they already start with `-`; boolean `true` becomes a bare flag). An optional `engine` key selects a named engine defined in `config.json`; otherwise the default engine is used. An optional `context_length` sets the context window reported by `/api/show`; it is metadata only and is not passed to the engine. For a Strata model, `path` is optional because the Strata profile or run config already names the model file.
+An array of model definitions. Each `params` entry is passed to the selected engine as a CLI flag (keys are prefixed with `--` unless they already start with `-`; boolean `true` becomes a bare flag). An optional `engine` key selects a named engine defined in `config.json`; otherwise the default engine is used. An optional `context_length` sets the context window reported by `/api/show`; it is metadata only and is not passed to the engine. An optional `capabilities` list (e.g. `["thinking", "vision"]`) overrides what `/api/show` reports; without it, `vision` is inferred from `--mmproj`/`vision` params and `thinking` is reported unless `params.reasoning` is `"off"`. For a Strata model, `path` is optional because the Strata profile or run config already names the model file.
 
 ```json
 [
@@ -276,10 +276,10 @@ Both bundles prepend the llama.cpp build directory to `PATH` and activate the pr
 
 | Endpoint | Method | Notes |
 |---|---|---|
-| `/api/chat` | POST | Streaming NDJSON (`{ message: { content }, done }`) or single JSON response. |
+| `/api/chat` | POST | Streaming NDJSON (`{ message: { content }, done }`) or single JSON response. `think`, `chat_template_kwargs` and common `options` are forwarded to the engine. |
 | `/api/generate` | POST | Prompt-based generation, streaming or single response. |
 | `/api/tags` | GET/POST | Returns `{ models: [{ name, size? }] }` from your config. |
-| `/api/show` | POST | Returns `{ model_info: { "llama.context_length" }, parameters }`. |
+| `/api/show` | POST | Returns `{ model_info: { "llama.context_length" }, parameters, capabilities }`. |
 | `/api/version` | GET | Returns `{ version }`. |
 
 ### OpenAI-compatible

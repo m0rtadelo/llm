@@ -107,12 +107,63 @@ def model_map_from_list(models):
     return {m["name"]: m for m in models}
 
 
+# Ollama-only request fields that must reach the engine. /api/chat and
+# /api/generate forward only model/messages/stream by default, which silently
+# breaks thinking control ("think": false) and sampling options.
+_THINK_OFF_LEVELS = {"", "false", "none", "off", "disabled"}
+
+# Ollama "options" names -> OpenAI chat-completion fields. Entries that only
+# make sense as engine launch flags (num_ctx, n_gpu_layers, ...) are skipped.
+_OPTION_MAP = {
+    "temperature": "temperature",
+    "top_p": "top_p",
+    "top_k": "top_k",
+    "min_p": "min_p",
+    "seed": "seed",
+    "stop": "stop",
+}
+
+
+def _add_ollama_controls(body, out):
+    """Map Ollama request fields onto their OpenAI equivalents in `out`.
+
+    `think` (bool or effort level name) becomes `chat_template_kwargs.enable_thinking`
+    or a top-level `reasoning_effort`; `chat_template_kwargs` passes through; the
+    common `options` entries are copied over. Engines that do not understand a
+    field ignore it (llama.cpp) or answer 400 (Basalt), so only values the
+    client actually sent are forwarded.
+    """
+    kwargs = dict(body.get("chat_template_kwargs") or {})
+    think = body.get("think")
+    if think is not None:
+        if isinstance(think, str):
+            level = think.strip().lower()
+            if level in _THINK_OFF_LEVELS:
+                kwargs["enable_thinking"] = False
+            elif level not in ("true", "on"):
+                out["reasoning_effort"] = think.strip()
+        elif not think:
+            kwargs["enable_thinking"] = False
+    if kwargs:
+        out["chat_template_kwargs"] = kwargs
+    options = body.get("options")
+    if isinstance(options, dict):
+        for src, dst in _OPTION_MAP.items():
+            if src in options:
+                out[dst] = options[src]
+        num_predict = options.get("num_predict")
+        if isinstance(num_predict, int) and num_predict > 0:
+            out.setdefault("max_tokens", num_predict)
+
+
 def ollama_chat_body_to_openai(body):
-    return {
+    out = {
         "model": body.get("model", ""),
         "messages": body.get("messages", []),
         "stream": body.get("stream", False),
     }
+    _add_ollama_controls(body, out)
+    return out
 
 
 def _upstream_timing(data):
@@ -766,7 +817,29 @@ class Server:
             "model_info": {"llama.context_length": ctx},
             "parameters": f"num_ctx {ctx}",
             "model": {"name": model["name"]},
+            "capabilities": self._capabilities(model),
         })
+
+    @staticmethod
+    def _capabilities(model):
+        """Ollama-style capabilities for clients (pi-ollama reads "thinking"
+        and "vision" from /api/show).
+
+        An explicit "capabilities" list in models.json wins; otherwise vision
+        is inferred from --mmproj/vision params and thinking from the absence
+        of a "reasoning": "off" param.
+        """
+        caps = model.get("capabilities")
+        if isinstance(caps, list):
+            return [str(c) for c in caps]
+        params = model.get("params", {})
+        keys = {str(k).lstrip("-").lower() for k in params}
+        out = []
+        if "mmproj" in keys or "vision" in keys:
+            out.append("vision")
+        if str(params.get("reasoning", "")).strip().lower() not in ("off", "false", "none", "disabled"):
+            out.append("thinking")
+        return out
 
     async def _ensure(self, model_name):
         if not self.mp.find_model(model_name):
@@ -858,6 +931,7 @@ class Server:
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": stream,
             }
+            _add_ollama_controls(body, openai_body)
 
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=None, sock_connect=15)
