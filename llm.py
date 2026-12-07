@@ -49,6 +49,11 @@ DEFAULT_CONFIG = {
     # When true, a monitor request counts as activity and keeps the model
     # loaded. Off by default so an open tab still respects idle_timeout.
     "monitor_keepalive": False,
+    # Processes to kill right before spawning an engine, to free RAM/VRAM
+    # (e.g. Steam in Big Picture mode). Names are matched per-platform:
+    # "steam" -> taskkill /IM steam.exe on Windows, pkill -x steam elsewhere.
+    # Set to [] to disable.
+    "kill_processes": ["steam"],
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -371,6 +376,7 @@ class ModelProcess:
             if not model:
                 raise ValueError(f"Unknown model: {model_name}")
 
+            await self._kill_processes()
             await self._stop_locked()
             port = find_free_port()
             cmd, engine_type = self._build_cmd(model, port)
@@ -436,6 +442,38 @@ class ModelProcess:
             self._current_model = model_name
             self._reset_idle()
             return port
+
+    async def _kill_processes(self):
+        """Kill configured processes (e.g. Steam) to free memory before a load.
+
+        Best effort: a non-zero exit just means the process wasn't running,
+        which is fine. Failures here must never block a model load.
+        """
+        names = self.config.get("kill_processes") or []
+        for raw in names:
+            name = str(raw).strip()
+            if not name:
+                continue
+            if os.name == "nt":
+                image = name if name.lower().endswith(".exe") else name + ".exe"
+                cmd = ["taskkill", "/F", "/T", "/IM", image]
+            else:
+                cmd = ["pkill", "-x", name]
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                code = await killer.wait()
+            except (FileNotFoundError, OSError) as exc:
+                logger.debug("Could not kill '%s': %s", name, exc)
+                continue
+            if code == 0:
+                logger.info("Killed %s to free memory before model load", name)
+            else:
+                logger.debug("taskkill/pkill for '%s' exited %s (not running?)", name, code)
 
     def _is_alive(self):
         return self._process is not None and self._process.returncode is None

@@ -327,11 +327,22 @@ The endpoint has no authentication and exposes the engine's UI (model name, hard
 
 Configure `llm` as a custom OpenAI-compatible provider in `opencode.json` using `@ai-sdk/openai-compatible` with `baseURL: http://localhost:11434/v1`. Add one entry per model under `provider.models`, then run `/models` in opencode to switch between them.
 
+## Tests
+
+Unit tests cover the Ollama/OpenAI translation layer, request mapping (`think`, `options`, `chat_template_kwargs`) and engine command construction. They use only the standard library, so no extra dependency is needed:
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+They also run under `pytest` if you have it installed (`python -m pytest tests`).
+
 ## Project layout
 
 | File | Purpose |
 |---|---|
 | [llm.py](llm.py) | The proxy server (single file). |
+| [tests/](tests/) | Unit tests (stdlib `unittest`, no extra deps). |
 | [config.json](config.json) | Example server configuration. |
 | [models.json](models.json) | Example model definitions. |
 | [llm.bat](llm.bat) | Windows wrapper. |

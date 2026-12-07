@@ -9,5 +9,6 @@
   "engines": {},
   "max_body_size": 33554432,
   "monitor_allow_control": false,
-  "monitor_keepalive": false
+  "monitor_keepalive": false,
+  "kill_processes": ["steam"]
 }
