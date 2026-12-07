@@ -13,7 +13,7 @@ Built and smoke-tested on macOS (server + menu bar app). Ready to deploy on Wind
   - macOS/Linux: `llm` shell script (activates `.venv`, runs `~/.config/llm/llm.py`)
 - **macOS extras**: `llm_tray.py` (rumps menu bar app), `llm.app` / `llm_service.app` bundles
 - **Config dir**: `~/.config/llm/` (macOS/Linux) or `%USERPROFILE%\.config\llm\` (Windows)
-  - `config.json` — server options (port, host, idle_timeout, load_timeout, llama_log_level, max_body_size, default `llama-server` binary and `llama-params`, plus named `engines` each with `server`, optional `type` (`llamacpp` default, `basalt` or `strata`) and `params`). Set `host` to `"0.0.0.0"` to accept remote connections; `"127.0.0.1"` for local-only.
+  - `config.json` — server options (port, host, idle_timeout, load_timeout, llama_log_level, max_body_size, `monitor_allow_control`, `monitor_keepalive`, default `llama-server` binary and `llama-params`, plus named `engines` each with `server`, optional `type` (`llamacpp` default, `basalt` or `strata`) and `params`). Set `host` to `"0.0.0.0"` to accept remote connections; `"127.0.0.1"` for local-only.
   - `models.json` — array of model definitions, each with `name`, `path` (optional for Strata models), `params` (engine CLI flags per model), optional `context_length` (reported by `/api/show`), optional `capabilities` (e.g. `["thinking", "vision"]`; otherwise inferred from `params` — `--mmproj`/`vision` for vision, `reasoning: "off"` disables thinking), and an optional `engine` naming an entry from `config.json → engines` (falls back to the default engine)
 - **Port**: 11434
 - **Dependencies**: Python 3.10+, `pip install aiohttp`; macOS menu bar app also needs `rumps`
@@ -38,6 +38,10 @@ Proxy server that manages the configured inference engine as a subprocess:
 | `POST /api/show` | Ollama | Returns model info including context length. Respond with `{ model_info: { "llama.context_length": <ctx-size> }, parameters: "num_ctx <ctx-size>" }` using the model's `context_length`, then `params.ctx-size`, then `params.max-context`, then `params.max_context`, or a fallback of 4096. Required by ollamaChat. |
 | `GET /api/tags` | Ollama | Returns `{ models: [{ name, size? }] }` — names from model config, size from file when present |
 | `GET /api/version` | Ollama | Returns `{ version }` |
+| `GET /` | — | `302` to `/monitor`. |
+| `GET /monitor` | HTML | `302` to `/monitor/#tab=hw` (Basalt) or `/monitor/#monitor` (Strata); a self-contained fallback page for llama.cpp or no model. |
+| `GET/HEAD /monitor/{tail}` | HTML/any | Reverse proxy of the active engine's UI: `/monitor/` → `/`, `/monitor/web/...` → `/web/...`, `/monitor/metrics` → `/metrics`, SSE streams. Read-only unless `monitor_allow_control`. Never forwards client Host/Origin/Referer/Cookie/Authorization. |
+| `GET /_monitor/info` | JSON | Internal state (`engine`, `model`, `ready`, `generation`, `available`) for the fallback page and the auto-reload script. |
 
 ## Cross-platform
 

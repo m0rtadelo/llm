@@ -14,6 +14,7 @@ Point any Ollama or OpenAI-compatible client (opencode, pi.dev, Continue, editor
 - **Streaming** — NDJSON streaming for Ollama endpoints, SSE passthrough for OpenAI.
 - **Per-model llama.cpp flags** — each model carries its own CLI parameters (context size, GPU layers, KV cache quant, flash attention, etc.).
 - **Per-model engine** — run llama.cpp for some models, Basalt for others, or Strata for others, selected per model in `models.json` while keeping a global default.
+- **Live monitor** — `/monitor` proxies the active Basalt or Strata UI (hardware, VRAM, tokens/s, live cards) on the proxy's own port; llama.cpp shows a message instead. Read-only by default.
 - **CORS enabled** — works from browser-based clients.
 - **Single file** — the whole server is [llm.py](llm.py); only dependency is `aiohttp`.
 
@@ -59,7 +60,9 @@ The server reads its configuration from `~/.config/llm/` on both platforms:
   "load_timeout": 600,
   "llama_log_level": "info",
   "engines": {},
-  "max_body_size": 33554432
+  "max_body_size": 33554432,
+  "monitor_allow_control": false,
+  "monitor_keepalive": false
 }
 ```
 
@@ -74,6 +77,8 @@ The server reads its configuration from `~/.config/llm/` on both platforms:
 | `llama_log_level` | Log level for engine stderr output: `info` (default), `debug`, `warning`, or `off` to silence it. |
 | `max_body_size` | Maximum HTTP request body size in bytes. Default `33554432` (32 MiB). Increase for image-to-text requests: images are sent base64-encoded, which inflates the JSON body by ~4/3, so 1-2 MB images need ~3-4 MB of headroom beyond the 1 MiB default. |
 | `engines` | Named alternative engines. Each key is an engine name with a `server` executable, an optional `type` (`llamacpp` by default, `basalt` or `strata`), and optional `params` array of strings. Models select one with `"engine"`. |
+| `monitor_allow_control` | If `true`, `/monitor` passes every HTTP method to the engine, including the UI's Load/Unload and chat buttons. Default `false` (read-only): only `GET` and `HEAD` are proxied. |
+| `monitor_keepalive` | If `true`, requests to `/monitor` count as activity and keep the model loaded. Default `false`: a monitor tab still respects `idle_timeout`. |
 
 #### Alternative engines
 
@@ -288,6 +293,27 @@ Both bundles prepend the llama.cpp build directory to `PATH` and activate the pr
 |---|---|---|
 | `/v1/chat/completions` | POST | Proxied to the upstream engine; streaming SSE passthrough. |
 | `/v1/models` | GET | Returns configured models in OpenAI list format. |
+
+### Monitor
+
+| Endpoint | Method | Notes |
+|---|---|---|
+| `/` | GET | Redirects to `/monitor`. |
+| `/monitor` | GET | Redirects to the active engine's live monitor tab: `#tab=hw` for Basalt, `#monitor` for Strata. |
+| `/monitor/...` | GET/HEAD | Reverse proxy of the engine's own UI: the HTML page, `web/` and `fonts/` assets, `/health`, `/metrics`, `/api/...` and the SSE streams. Real-time updates keep working. |
+| `/_monitor/info` | GET | Internal JSON (`engine`, `model`, `ready`, `generation`, `available`) used by the fallback page and the auto-reload script. |
+
+`/monitor` is a pass-through to the engine's HTML, not a JSON snapshot: you get the same cards, VRAM charts and tokens/s the engine's own page shows, updated live while the model works. Both engines bind their UI to `127.0.0.1` on an ephemeral port, so the proxy is the only way to reach it from the LAN.
+
+Behaviour:
+
+- **Read-only.** Only `GET` and `HEAD` are proxied; `POST`/`PUT`/`DELETE` return `403` so the engine UI's Load/Unload/chat cannot diverge from `llm`'s model lifecycle. Set `"monitor_allow_control": true` to pass every method through.
+- **No keepalive by default.** Monitor requests do not reset the idle timer, so an open tab still lets `idle_timeout` unload the model. Set `"monitor_keepalive": true` to keep a watched model loaded.
+- **No model / llama.cpp.** A self-contained page explains the state and switches to the monitor automatically when a Basalt or Strata model becomes ready.
+- **Model changes.** The proxied page reloads itself when the active model changes or is unloaded, so a stale tab never talks to a different engine.
+- **Strata's `/api-monitor` page** is not proxied (it uses absolute `/web` and `/api` URLs); it redirects back to the Monitor tab.
+
+The endpoint has no authentication and exposes the engine's UI (model name, hardware, configuration) to anyone who can reach the proxy. Run `llm` on a trusted network, or keep `host` at `127.0.0.1`.
 
 ## How it works
 

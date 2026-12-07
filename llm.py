@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import collections
 import errno
+import html
 import json
 import logging
 import os
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from string import Template
 
 import aiohttp
 from aiohttp import web
@@ -40,6 +42,13 @@ DEFAULT_CONFIG = {
     # chat requests carrying images, since base64-encoded images inflate the
     # JSON body beyond that ceiling.
     "max_body_size": 32 * 1024 * 1024,
+    # /monitor proxies the engine's own HTML monitor. Read-only by default:
+    # POST/PUT/DELETE are refused so the engine UI's Load/Unload/chat cannot
+    # fight llm's model lifecycle. Set true to pass every method through.
+    "monitor_allow_control": False,
+    # When true, a monitor request counts as activity and keeps the model
+    # loaded. Off by default so an open tab still respects idle_timeout.
+    "monitor_keepalive": False,
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -78,6 +87,57 @@ _STRATA_RESERVED_PARAMS = {
     "no-api-key",
 }
 _STRATA_SELECTION_PARAMS = {"profile", "config"}
+
+# Hop-by-hop headers the /monitor proxy must not copy from the engine.
+_HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "content-length",
+    "content-encoding", "set-cookie", "date", "server",
+}
+
+# Absolute URLs inside an engine's page (href="/web/...", src="/fonts/...")
+# must point back into the /monitor/ prefix. Protocol-relative "//host" and
+# pure fragments are left alone.
+_ABS_URL_RE = re.compile(r'(\b(?:href|src|action)\s*=\s*["\'])/(?![/#])')
+_CSS_URL_RE = re.compile(r'(url\(\s*["\']?)/(?![/#])')
+
+# Shown when there is no engine monitor to proxy. Self-contained: it polls
+# /_monitor/info and reloads /monitor as soon as a Basalt/Strata model is live.
+_MONITOR_PAGE = Template("""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$title - llm</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:32px;
+  font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+  background:#0b0d10;color:#e6e9ee}
+.card{max-width:580px;width:100%;background:#12151a;border:1px solid #232833;
+  border-radius:16px;padding:28px 30px;box-shadow:0 18px 60px rgba(0,0,0,.45)}
+.badge{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:600;
+  letter-spacing:.08em;text-transform:uppercase;color:#8b95a7;margin-bottom:14px}
+.dot{width:8px;height:8px;border-radius:50%;background:$color;
+  box-shadow:0 0 0 4px rgba(255,255,255,.06)}
+h1{margin:0 0 10px;font-size:22px;letter-spacing:-.02em}
+p{margin:0;color:#a6b0c0}
+.meta{margin-top:20px;padding-top:16px;border-top:1px solid #232833;font-size:13px;color:#7d8798}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#c9d3e3}
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="badge"><span class="dot"></span>$badge</div>
+  <h1>$title</h1>
+  <p>$message</p>
+  <div class="meta">$meta</div>
+</main>
+<script>$script</script>
+</body>
+</html>
+""")
 
 
 def load_config():
@@ -265,6 +325,12 @@ class ModelProcess:
         self._ready_event = asyncio.Event()
         self._active_requests = 0
         self._log_task = None
+        # Monitor state: the engine type and port are known from the moment a
+        # spawn starts, so /monitor can describe a model that is still loading.
+        self._engine_type = None
+        self._pending_model = None
+        self._pending_port = None
+        self._generation = 0
 
     def find_model(self, name):
         return self._model_index.get(name)
@@ -272,6 +338,28 @@ class ModelProcess:
     @property
     def current(self):
         return self._current_model
+
+    def monitor_target(self):
+        """Snapshot for /monitor, taken without self._lock.
+
+        ensure_model() holds the lock for the whole load, so a monitor request
+        must never wait on it. These fields are assigned from the event loop,
+        so reading them is consistent enough; a concurrent swap only means the
+        proxy retries against the new port (the served page reloads itself).
+        """
+        ready = self._current_model is not None and self._port is not None
+        return {
+            "engine": self._engine_type,
+            "model": self._current_model or self._pending_model,
+            "port": self._port if ready else self._pending_port,
+            "ready": ready,
+            "generation": self._generation,
+        }
+
+    def keepalive(self):
+        """Restart the idle timer: used by /monitor when monitor_keepalive is on."""
+        if self._current_model is not None:
+            self._reset_idle()
 
     async def ensure_model(self, model_name):
         async with self._lock:
@@ -287,6 +375,12 @@ class ModelProcess:
             port = find_free_port()
             cmd, engine_type = self._build_cmd(model, port)
             engine_label = model.get("engine") or "llama-server"
+            # Publish monitor state before the (possibly long) load so
+            # /monitor can report "starting" instead of "no model".
+            self._engine_type = engine_type
+            self._pending_model = model_name
+            self._pending_port = port
+            self._generation += 1
             logger.info(
                 "Spawning %s with engine %s (%s) on port %d",
                 model_name,
@@ -662,6 +756,9 @@ class ModelProcess:
         self._process = None
         self._port = None
         self._current_model = None
+        self._engine_type = None
+        self._pending_model = None
+        self._pending_port = None
 
     async def _terminate_tree(self, proc):
         """Stop the engine and every child it spawned.
@@ -840,6 +937,294 @@ class Server:
         if str(params.get("reasoning", "")).strip().lower() not in ("off", "false", "none", "disabled"):
             out.append("thinking")
         return out
+
+    # ------------------------------------------------------------- /monitor
+
+    async def handle_root(self, request):
+        """The bare root is not part of the API; send it to the monitor."""
+        raise web.HTTPFound("/monitor")
+
+    async def handle_monitor_info(self, request):
+        """Internal JSON for the fallback page and the injected reload script."""
+        target = self.mp.monitor_target()
+        return web.json_response(
+            {
+                "engine": target["engine"],
+                "model": target["model"],
+                "ready": target["ready"],
+                "generation": target["generation"],
+                "available": self._monitor_available(target),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_monitor(self, request):
+        target = self.mp.monitor_target()
+        if self._monitor_available(target):
+            tab = "#tab=hw" if target["engine"] == "basalt" else "#monitor"
+            # The trailing slash matters: the engine pages resolve their
+            # assets and fetches relative to /monitor/.
+            raise web.HTTPFound(f"/monitor/{tab}")
+        if target["engine"] in ("basalt", "strata"):
+            return self._monitor_page(target, "starting")
+        if target["engine"] == "llamacpp":
+            return self._monitor_page(target, "llama")
+        return self._monitor_page(target, "none")
+
+    async def handle_monitor_proxy(self, request):
+        """Reverse-proxy the active engine's own HTML monitor under /monitor/."""
+        if request.method not in ("GET", "HEAD") and not self.config.get(
+            "monitor_allow_control", False
+        ):
+            return web.json_response(
+                {
+                    "error": 'the monitor is read-only; set "monitor_allow_control": '
+                    "true in config.json to allow this request"
+                },
+                status=403,
+            )
+
+        target = self.mp.monitor_target()
+        engine = target["engine"]
+        tail = request.match_info.get("tail", "")
+        document = tail in ("", "index.html")
+
+        if engine not in ("basalt", "strata"):
+            if document:
+                return self._monitor_page(
+                    target, "llama" if engine == "llamacpp" else "none"
+                )
+            return web.json_response(
+                {"error": "no engine monitor for this model"}, status=404
+            )
+
+        # Strata's request-monitor page uses absolute /web and /api URLs, so it
+        # cannot live under the prefix; send it back to the Monitor tab.
+        if engine == "strata" and tail == "api-monitor":
+            raise web.HTTPFound("/monitor/#monitor")
+
+        if not target["ready"] or target["port"] is None:
+            if document:
+                return self._monitor_page(target, "starting")
+            return web.json_response(
+                {"error": "the engine is still starting"}, status=503
+            )
+
+        if self.config.get("monitor_keepalive", False):
+            self.mp.keepalive()
+
+        # Keep the upstream path percent-encoded; only strip the prefix.
+        raw_path = request.rel_url.raw_path
+        prefix = "/monitor/"
+        tail_raw = raw_path[len(prefix):] if raw_path.startswith(prefix) else ""
+        if ".." in tail_raw.split("/"):
+            return web.json_response({"error": "invalid path"}, status=400)
+        url = f"http://127.0.0.1:{target['port']}/{tail_raw}"
+        if request.query_string:
+            url += "?" + request.query_string
+
+        # Never forward the client's Host/Origin/Referer/Cookie/Authorization:
+        # aiohttp sets Host to 127.0.0.1:<port>, an IP, which passes Basalt's
+        # and Strata's DNS-rebinding check.
+        headers = {"Accept-Encoding": "identity"}
+        for name in (
+            "Accept",
+            "Accept-Language",
+            "Range",
+            "If-None-Match",
+            "If-Modified-Since",
+        ):
+            value = request.headers.get(name)
+            if value:
+                headers[name] = value
+        headers.setdefault("Accept", "*/*")
+
+        body = None
+        if request.method not in ("GET", "HEAD"):
+            body = await request.read()
+            content_type = request.headers.get("Content-Type")
+            if content_type:
+                headers["Content-Type"] = content_type
+
+        static = tail_raw.startswith(("web/", "fonts/"))
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=None, sock_connect=5)
+            ) as sess:
+                async with sess.request(
+                    request.method,
+                    url,
+                    headers=headers,
+                    data=body,
+                    allow_redirects=False,
+                ) as upstream:
+                    return await self._relay_monitor(
+                        request, upstream, target, static
+                    )
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            logger.debug("Monitor upstream error for %s: %s", url, exc)
+            if document:
+                return self._monitor_page(target, "starting")
+            return web.json_response(
+                {"error": f"engine monitor unavailable: {exc}"},
+                status=502,
+                headers={"Cache-Control": "no-store"},
+            )
+
+    async def _relay_monitor(self, request, upstream, target, static):
+        content_type = upstream.headers.get("Content-Type", "").lower()
+        is_html = "text/html" in content_type
+
+        if is_html and request.method != "HEAD":
+            raw = await upstream.read()
+            text = self._rewrite_monitor_html(
+                raw.decode("utf-8", "replace"), target
+            )
+            resp = web.Response(status=upstream.status, text=text)
+            self._copy_monitor_headers(upstream, resp)
+            content_type = (
+                upstream.headers.get("Content-Type") or "text/html"
+            )
+            if "charset" not in content_type.lower():
+                content_type += "; charset=utf-8"
+            resp.headers["Content-Type"] = content_type
+            if not static:
+                resp.headers["Cache-Control"] = "no-store"
+            return resp
+
+        resp = web.StreamResponse(status=upstream.status)
+        self._copy_monitor_headers(upstream, resp)
+        if not static:
+            resp.headers["Cache-Control"] = "no-store"
+        # A redirect from the engine points at its own root; keep the browser
+        # inside the prefix so the page keeps working.
+        location = upstream.headers.get("Location")
+        if location and location.startswith("/") and not location.startswith("//"):
+            resp.headers["Location"] = "/monitor" + location
+
+        await resp.prepare(request)
+        if request.method != "HEAD":
+            try:
+                async for chunk in upstream.content.iter_any():
+                    await resp.write(chunk)
+            except (
+                ConnectionResetError,
+                ClientConnectionResetError,
+                aiohttp.ClientError,
+                OSError,
+            ):
+                pass  # browser closed the tab; the session closes upstream
+        try:
+            await resp.write_eof()
+        except (ConnectionResetError, OSError):
+            pass
+        return resp
+
+    @staticmethod
+    def _copy_monitor_headers(upstream, resp):
+        for name, value in upstream.headers.items():
+            if name.lower() in _HOP_BY_HOP:
+                continue
+            try:
+                resp.headers[name] = value
+            except (ValueError, TypeError):
+                pass
+
+    @staticmethod
+    def _rewrite_monitor_html(text, target):
+        """Point the engine's absolute URLs at /monitor/ and add a watcher.
+
+        The main Basalt/Strata pages already use relative URLs; this also fixes
+        Basalt's /api-monitor page and reloads the tab when the model changes or
+        is unloaded, so a stale page never talks to a different engine.
+        """
+        text = _ABS_URL_RE.sub(r"\1/monitor/", text)
+        text = _CSS_URL_RE.sub(r"\1/monitor/", text)
+        served = json.dumps(
+            {
+                "gen": int(target.get("generation") or 0),
+                "engine": target.get("engine"),
+            }
+        )
+        script = (
+            "<script>(function(){var served="
+            + served
+            + ";function poll(){fetch('/_monitor/info',{cache:'no-store'})"
+            ".then(function(r){return r.json();}).then(function(i){"
+            "if(i.generation!==served.gen||i.engine!==served.engine){"
+            "location.replace('/monitor');}}).catch(function(){});}"
+            "setInterval(poll,2000);})();</script>"
+        )
+        index = text.lower().rfind("</body>")
+        if index >= 0:
+            return text[:index] + script + text[index:]
+        return text + script
+
+    @staticmethod
+    def _monitor_available(target):
+        return target["ready"] and target["engine"] in ("basalt", "strata")
+
+    def _monitor_page(self, target, kind):
+        engine = target.get("engine")
+        model = target.get("model") or ""
+        if kind == "llama":
+            title = "No live monitor for llama.cpp"
+            message = (
+                "llama.cpp does not expose a live monitor (VRAM, tokens per "
+                "second). Load a Basalt or Strata model to use this page."
+            )
+            badge, color = "llama.cpp", "#f0b429"
+        elif kind == "starting":
+            title = "Starting the engine"
+            message = (
+                "The engine is starting. This page switches to its monitor as "
+                "soon as it is ready."
+            )
+            badge, color = "starting", "#4c9aff"
+        else:
+            title = "No model loaded"
+            message = (
+                "No model is loaded. Load one from your client and this page "
+                "switches to its monitor automatically."
+            )
+            badge, color = "idle", "#8b95a7"
+
+        meta = []
+        if model:
+            meta.append(f"model <code>{html.escape(model)}</code>")
+        if engine:
+            meta.append(f"engine <code>{html.escape(str(engine))}</code>")
+        meta_text = " &middot; ".join(meta) or "No active engine"
+
+        watcher = (
+            "<script>(function(){var served={engine:%s,available:%s,gen:%s};"
+            "function check(){fetch('/_monitor/info',{cache:'no-store'})"
+            ".then(function(r){return r.json();}).then(function(i){"
+            "if(i.engine!==served.engine||i.available!==served.available"
+            "||i.generation!==served.gen){"
+            "location.replace('/monitor');}}).catch(function(){});}"
+            "setInterval(check,3000);})();</script>"
+            % (
+                json.dumps(engine),
+                "true" if self._monitor_available(target) else "false",
+                int(target.get("generation") or 0),
+            )
+        )
+
+        page = _MONITOR_PAGE.safe_substitute(
+            title=html.escape(title),
+            message=html.escape(message),
+            badge=html.escape(badge),
+            color=color,
+            meta=meta_text,
+            script=watcher,
+        )
+        return web.Response(
+            text=page,
+            content_type="text/html",
+            charset="utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def _ensure(self, model_name):
         if not self.mp.find_model(model_name):
@@ -1089,6 +1474,7 @@ def create_app(config, models):
     app.on_startup.append(_start_watchdog)
     app.on_cleanup.append(_stop_watchdog)
 
+    app.router.add_get("/", sv.handle_root)
     app.router.add_get("/api/tags", sv.handle_api_tags)
     app.router.add_post("/api/tags", sv.handle_api_tags)
     app.router.add_get("/api/version", sv.handle_api_version)
@@ -1097,6 +1483,12 @@ def create_app(config, models):
     app.router.add_post("/api/generate", sv.handle_api_generate)
     app.router.add_get("/v1/models", sv.handle_v1_models)
     app.router.add_post("/v1/chat/completions", sv.handle_v1_chat)
+
+    # Engine monitor: /monitor redirects to the right tab, /monitor/<tail>
+    # proxies the engine's own UI (assets, /metrics, SSE) in read-only mode.
+    app.router.add_get("/monitor", sv.handle_monitor)
+    app.router.add_route("*", "/monitor/{tail:.*}", sv.handle_monitor_proxy)
+    app.router.add_get("/_monitor/info", sv.handle_monitor_info)
 
     return app
 

@@ -7,5 +7,7 @@
   "load_timeout": 600,
   "llama_log_level": "info",
   "engines": {},
-  "max_body_size": 33554432
+  "max_body_size": 33554432,
+  "monitor_allow_control": false,
+  "monitor_keepalive": false
 }

@@ -108,7 +108,7 @@ class LLMTray(rumps.App):
             pass
 
     def _open_browser(self, _):
-        webbrowser.open(f"http://localhost:{self.server_port}")
+        webbrowser.open(f"http://localhost:{self.server_port}/monitor")
 
     def _quit(self, _):
         self._stop()
