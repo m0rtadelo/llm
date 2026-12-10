@@ -139,7 +139,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#c9d
   <p>$message</p>
   <div class="meta">$meta</div>
 </main>
-<script>$script</script>
+$script
 </body>
 </html>
 """)
