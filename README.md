@@ -14,6 +14,7 @@ Point any Ollama or OpenAI-compatible client (opencode, pi.dev, Continue, editor
 - **Streaming** — NDJSON streaming for Ollama endpoints, SSE passthrough for OpenAI.
 - **Per-model llama.cpp flags** — each model carries its own CLI parameters (context size, GPU layers, KV cache quant, flash attention, etc.).
 - **Per-model engine** — run llama.cpp for some models, Basalt for others, or Strata for others, selected per model in `models.json` while keeping a global default.
+- **Web configuration** — use `/config` to edit models and named engines, then apply them without restarting the service.
 - **Live monitor** — `/monitor` proxies the active Basalt or Strata UI (hardware, VRAM, tokens/s, live cards) on the proxy's own port; llama.cpp shows a message instead. Read-only by default.
 - **CORS enabled** — works from browser-based clients.
 - **Single file** — the whole server is [llm.py](llm.py); only dependency is `aiohttp`.
@@ -294,11 +295,19 @@ Both bundles prepend the llama.cpp build directory to `PATH` and activate the pr
 | `/v1/chat/completions` | POST | Proxied to the upstream engine; streaming SSE passthrough. |
 | `/v1/models` | GET | Returns configured models in OpenAI list format. |
 
+### Web UI
+
+| Endpoint | Method | Notes |
+|---|---|---|
+| `/` | GET | Landing page with links to the Monitor and Configuration pages. |
+| `/config` | GET | Configuration editor for `models.json` and the `engines` section of `config.json`. |
+| `/api/config` | GET | Reads the editable models and engine settings from disk. |
+| `/api/config` | POST | Validates and saves models and engines, then stops the active engine and applies the new settings. Other `config.json` settings are preserved. |
+
 ### Monitor
 
 | Endpoint | Method | Notes |
 |---|---|---|
-| `/` | GET | Redirects to `/monitor`. |
 | `/monitor` | GET | Redirects to the active engine's live monitor tab: `#tab=hw` for Basalt, `#monitor` for Strata. |
 | `/monitor/...` | GET/HEAD | Reverse proxy of the engine's own UI: the HTML page, `web/` and `fonts/` assets, `/health`, `/metrics`, `/api/...` and the SSE streams. Real-time updates keep working. |
 | `/_monitor/info` | GET | Internal JSON (`engine`, `model`, `ready`, `generation`, `available`) used by the fallback page and the auto-reload script. |

@@ -18,6 +18,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from string import Template
@@ -144,6 +145,146 @@ $script
 </html>
 """)
 
+_HOME_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;
+  font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;
+  background:#0b0d10;color:#e6e9ee}
+main{width:min(440px,100%);padding:30px;background:#12151a;
+  border:1px solid #232833;border-radius:16px}
+h1{margin:0 0 8px;font-size:26px}
+p{margin:0 0 24px;color:#a6b0c0}
+nav{display:grid;gap:12px}
+a{padding:13px 16px;border-radius:9px;background:#1a2533;color:#d9e8ff;
+  text-decoration:none;font-weight:600}
+a:hover{background:#24364b}
+</style>
+</head>
+<body>
+<main>
+  <h1>llm</h1>
+  <p>Local inference server</p>
+  <nav aria-label="Main navigation">
+    <a href="/monitor">Monitor</a>
+    <a href="/config">Configuration</a>
+  </nav>
+</main>
+</body>
+</html>
+"""
+
+_CONFIG_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Configuration - llm</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:#0b0d10;color:#e6e9ee;
+  font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1100px;margin:auto}
+header{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px}
+h1{font-size:24px;margin:0}
+a{color:#9cc8ff}
+.editors{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+section{min-width:0}
+h2{font-size:16px;margin:0 0 8px}
+textarea{width:100%;height:min(62vh,620px);resize:vertical;padding:14px;
+  border:1px solid #303846;border-radius:9px;background:#12151a;color:#e6e9ee;
+  font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;tab-size:2}
+.actions{display:flex;gap:10px;margin-top:16px;align-items:center;flex-wrap:wrap}
+button{border:0;border-radius:8px;padding:10px 15px;background:#2d6cdf;
+  color:white;font:inherit;font-weight:600;cursor:pointer}
+button.secondary{background:#29313d}
+button:disabled{opacity:.55;cursor:wait}
+#status{color:#a6b0c0}
+#status.error{color:#ff8585}
+.note{margin:14px 0 0;color:#a6b0c0}
+@media(max-width:720px){.editors{grid-template-columns:1fr}textarea{height:42vh}}
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Configuration</h1><nav><a href="/">Home</a> · <a href="/monitor">Monitor</a></nav></header>
+  <div class="editors">
+    <section><h2>models.json</h2><textarea id="models" spellcheck="false" aria-label="Models JSON"></textarea></section>
+    <section><h2>config.json — engines</h2><textarea id="engines" spellcheck="false" aria-label="Engines JSON"></textarea></section>
+  </div>
+  <div class="actions">
+    <button id="reload" class="secondary" type="button">Reload from disk</button>
+    <button id="apply" type="button">Apply changes</button>
+    <span id="status" role="status"></span>
+  </div>
+  <p class="note">Applying changes stops the currently running engine. Other config.json settings are left unchanged.</p>
+</main>
+<script>
+(function(){
+  var models=document.getElementById('models');
+  var engines=document.getElementById('engines');
+  var status=document.getElementById('status');
+  var reload=document.getElementById('reload');
+  var apply=document.getElementById('apply');
+  function show(message,error){
+    status.textContent=message;
+    status.className=error?'error':'';
+  }
+  function setBusy(busy){
+    reload.disabled=busy;
+    apply.disabled=busy;
+  }
+  async function load(){
+    setBusy(true);
+    show('Loading configuration…');
+    try{
+      var response=await fetch('/api/config',{cache:'no-store'});
+      var data=await response.json();
+      if(!response.ok) throw new Error(data.error||response.statusText);
+      models.value=JSON.stringify(data.models,null,2);
+      engines.value=JSON.stringify(data.engines,null,2);
+      show('Configuration loaded.');
+    }catch(error){show(error.message,true);}
+    finally{setBusy(false);}
+  }
+  async function save(){
+    var config;
+    try{
+      config={models:JSON.parse(models.value),engines:JSON.parse(engines.value)};
+    }catch(error){show('Invalid JSON: '+error.message,true);return;}
+    if(!confirm('Applying changes will stop the active engine. Continue?')) return;
+    setBusy(true);
+    show('Validating, saving and stopping the active engine…');
+    try{
+      var response=await fetch('/api/config',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(config)
+      });
+      var data=await response.json();
+      if(!response.ok) throw new Error(data.error||response.statusText);
+      models.value=JSON.stringify(data.models,null,2);
+      engines.value=JSON.stringify(data.engines,null,2);
+      show('Configuration applied. The engine is stopped.');
+    }catch(error){show(error.message,true);}
+    finally{setBusy(false);}
+  }
+  reload.addEventListener('click',load);
+  apply.addEventListener('click',save);
+  load();
+})();
+</script>
+</body>
+</html>
+"""
+
 
 def load_config():
     config_path = CONFIG_DIR / "config.json"
@@ -160,6 +301,95 @@ def load_config():
             models = json.load(f)
 
     return config, models
+
+
+def _read_editable_config():
+    config_path = CONFIG_DIR / "config.json"
+    models_path = CONFIG_DIR / "models.json"
+    config = {}
+    if config_path.exists():
+        with open(config_path, encoding="utf-8") as f:
+            config = json.load(f)
+        if not isinstance(config, dict):
+            raise ValueError("config.json must contain a JSON object")
+
+    if models_path.exists():
+        with open(models_path, encoding="utf-8") as f:
+            models = json.load(f)
+    else:
+        models = []
+    return models, config.get("engines", {})
+
+
+def _atomic_write_bytes(path, content):
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=path.parent, prefix=f".{path.name}.", delete=False
+        ) as f:
+            temp_path = Path(f.name)
+            f.write(content)
+        os.replace(temp_path, path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def _persist_editable_config(models, engines):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    config_path = CONFIG_DIR / "config.json"
+    models_path = CONFIG_DIR / "models.json"
+
+    config = {}
+    if config_path.exists():
+        with open(config_path, encoding="utf-8") as f:
+            config = json.load(f)
+        if not isinstance(config, dict):
+            raise ValueError("config.json must contain a JSON object")
+    config["engines"] = engines
+
+    documents = {
+        models_path: (json.dumps(models, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+        config_path: (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+    }
+    originals = {
+        path: path.read_bytes() if path.exists() else None for path in documents
+    }
+    staged = {}
+    replaced = []
+    try:
+        for path, content in documents.items():
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=path.parent, prefix=f".{path.name}.", delete=False
+            ) as f:
+                staged[path] = Path(f.name)
+                f.write(content)
+
+        for path in documents:
+            os.replace(staged[path], path)
+            del staged[path]
+            replaced.append(path)
+    except Exception as exc:
+        rollback_errors = []
+        for path in reversed(replaced):
+            try:
+                original = originals[path]
+                if original is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    _atomic_write_bytes(path, original)
+            except OSError as rollback_error:
+                rollback_errors.append(f"{path}: {rollback_error}")
+        if rollback_errors:
+            raise OSError(
+                f"could not save configuration ({exc}); rollback failed for "
+                + "; ".join(rollback_errors)
+            ) from exc
+        raise
+    finally:
+        for temp_path in staged.values():
+            temp_path.unlink(missing_ok=True)
 
 
 def find_free_port():
@@ -339,6 +569,11 @@ class ModelProcess:
 
     def find_model(self, name):
         return self._model_index.get(name)
+
+    def set_configuration(self, config, models):
+        self.config = config
+        self.models = models
+        self._model_index = model_map_from_list(models)
 
     @property
     def current(self):
@@ -906,6 +1141,51 @@ class Server:
         self.config = config
         self.models = models
         self.mp = ModelProcess(config, models)
+        self._config_lock = asyncio.Lock()
+
+    @staticmethod
+    def _validate_editable_config(models, engines, current_config):
+        if not isinstance(models, list) or not models:
+            raise ValueError("models must be a non-empty JSON array")
+        if not isinstance(engines, dict):
+            raise ValueError("engines must be a JSON object")
+
+        config = dict(current_config)
+        config["engines"] = engines
+        validator = ModelProcess(config, models)
+
+        for name in engines:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("engine names must be non-empty strings")
+            try:
+                validator._resolve_engine({"engine": name})
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f'engine "{name}": {exc}') from exc
+
+        names = set()
+        for index, model in enumerate(models):
+            label = f"models[{index}]"
+            if not isinstance(model, dict):
+                raise ValueError(f"{label} must be a JSON object")
+            name = model.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f'{label} must have a non-empty "name"')
+            if name in names:
+                raise ValueError(f'duplicate model name "{name}"')
+            names.add(name)
+            if not isinstance(model.get("params", {}), dict):
+                raise ValueError(f'model "{name}" params must be a JSON object')
+            try:
+                _, _, engine_type = validator._resolve_engine(model)
+                if engine_type != "strata" and not model.get("path"):
+                    raise ValueError('"path" is required for this engine')
+                if engine_type != "strata" and not isinstance(model["path"], str):
+                    raise ValueError('"path" must be a string for this engine')
+                validator._build_cmd(model, 1)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f'model "{name}": {exc}') from exc
+
+        return config
 
     async def handle_api_version(self, request):
         return web.json_response({"version": "0.1.0"})
@@ -979,8 +1259,73 @@ class Server:
     # ------------------------------------------------------------- /monitor
 
     async def handle_root(self, request):
-        """The bare root is not part of the API; send it to the monitor."""
-        raise web.HTTPFound("/monitor")
+        """Serve the landing page linking to the monitor and configuration."""
+        return web.Response(
+            text=_HOME_PAGE,
+            content_type="text/html",
+            charset="utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_config_page(self, request):
+        return web.Response(
+            text=_CONFIG_PAGE,
+            content_type="text/html",
+            charset="utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_config_api_get(self, request):
+        try:
+            models, engines = _read_editable_config()
+        except (OSError, ValueError) as exc:
+            return web.json_response(
+                {"error": f"could not read configuration files: {exc}"},
+                status=500,
+                headers={"Cache-Control": "no-store"},
+            )
+        return web.json_response(
+            {"models": models, "engines": engines},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_config_api_post(self, request):
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeDecodeError) as exc:
+            return web.json_response(
+                {"error": f"request body must be valid JSON: {exc}"}, status=400
+            )
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"error": "request body must be a JSON object"}, status=400
+            )
+
+        models = body.get("models")
+        engines = body.get("engines")
+        async with self._config_lock:
+            try:
+                config = self._validate_editable_config(
+                    models, engines, self.config
+                )
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+
+            await self.mp.stop()
+            try:
+                _persist_editable_config(models, engines)
+            except (OSError, ValueError) as exc:
+                return web.json_response(
+                    {"error": f"could not save configuration: {exc}"}, status=500
+                )
+
+            self.config = config
+            self.models = models
+            self.mp.set_configuration(config, models)
+
+        return web.json_response(
+            {"models": models, "engines": engines, "stopped": True}
+        )
 
     async def handle_monitor_info(self, request):
         """Internal JSON for the fallback page and the injected reload script."""
@@ -1265,19 +1610,20 @@ class Server:
         )
 
     async def _ensure(self, model_name):
-        if not self.mp.find_model(model_name):
-            logger.warning("Model '%s' is not configured", model_name)
-            return web.json_response(
-                {"error": f"unknown model: {model_name}"}, status=404
-            )
-        try:
-            return await self.mp.ensure_model(model_name)
-        except Exception as exc:
-            logger.error("Model '%s' failed to load: %s", model_name, exc)
-            logger.debug("Load failure details", exc_info=True)
-            return web.json_response(
-                {"error": f"model '{model_name}' failed to load: {exc}"},
-                status=503)
+        async with self._config_lock:
+            if not self.mp.find_model(model_name):
+                logger.warning("Model '%s' is not configured", model_name)
+                return web.json_response(
+                    {"error": f"unknown model: {model_name}"}, status=404
+                )
+            try:
+                return await self.mp.ensure_model(model_name)
+            except Exception as exc:
+                logger.error("Model '%s' failed to load: %s", model_name, exc)
+                logger.debug("Load failure details", exc_info=True)
+                return web.json_response(
+                    {"error": f"model '{model_name}' failed to load: {exc}"},
+                    status=503)
 
     async def handle_v1_chat(self, request):
         body = await request.json()
@@ -1527,6 +1873,9 @@ def create_app(config, models):
     app.router.add_get("/monitor", sv.handle_monitor)
     app.router.add_route("*", "/monitor/{tail:.*}", sv.handle_monitor_proxy)
     app.router.add_get("/_monitor/info", sv.handle_monitor_info)
+    app.router.add_get("/config", sv.handle_config_page)
+    app.router.add_get("/api/config", sv.handle_config_api_get)
+    app.router.add_post("/api/config", sv.handle_config_api_post)
 
     return app
 
