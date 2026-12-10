@@ -191,7 +191,7 @@ _CONFIG_PAGE = """<!doctype html>
 *{box-sizing:border-box}
 body{margin:0;padding:24px;background:#0b0d10;color:#e6e9ee;
   font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1100px;margin:auto}
+main{max-width:1900px;margin:auto}
 header{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px}
 h1{font-size:24px;margin:0}
 a{color:#9cc8ff}
