@@ -35,8 +35,8 @@ DEFAULT_CONFIG = {
     "llama-params": [],
     "port": 11434,
     "host": "0.0.0.0",
-    "idle_timeout": 300,
-    "load_timeout": 600,
+    "idle_timeout": 600,
+    "load_timeout": 300,
     "llama_log_level": "info",
     "engines": {},
     # HTTP request body limit in bytes. The aiohttp default (1 MiB) rejects
@@ -889,7 +889,7 @@ class ModelProcess:
         Basalt and Strata answer /health while they are still loading, so
         their JSON is checked for the loaded/loading flags.
         """
-        timeout = self.config.get("load_timeout", 600)
+        timeout = self.config.get("load_timeout", 300)
         url = f"http://127.0.0.1:{port}/health"
         deadline = time.monotonic() + timeout
         last_error = None
@@ -1093,7 +1093,7 @@ class ModelProcess:
         self._cancel_idle()
         if self._active_requests > 0:
             return
-        timeout = self.config.get("idle_timeout", 300)
+        timeout = self.config.get("idle_timeout", 600)
         if timeout > 0:
             loop = asyncio.get_running_loop()
             self._idle_timer = loop.call_later(
