@@ -57,6 +57,11 @@ DEFAULT_CONFIG = {
     "kill_processes": ["steam"],
 }
 
+# Optional per-model metadata beyond engine params, declared in models.json
+# and reported by /api/show using Ollama's standard shapes:
+#   "thinking"   -> {"values": [...], "default": "..."} (Ollama's thinking object)
+#   "max_tokens" -> exposed as the Modelfile "num_predict" parameter
+
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 # Engine "type" values accepted in config.json. "llamacpp" is the default so
@@ -284,6 +289,50 @@ button:disabled{opacity:.55;cursor:wait}
 </body>
 </html>
 """
+
+
+def _validate_model_metadata(model, label):
+    """Validate the optional per-model metadata reported by /api/show.
+
+    `thinking` mirrors Ollama's standard {"values": [...], "default": "..."}
+    object (level names are model-defined, as in Ollama). `max_tokens` is a
+    positive integer, exposed as the Modelfile "num_predict" parameter.
+    Raises ValueError with a message prefixed by `label` on any problem.
+    """
+    thinking = model.get("thinking")
+    if thinking is not None:
+        if not isinstance(thinking, dict):
+            raise ValueError(f'{label} "thinking" must be a JSON object')
+        unknown = sorted(set(thinking) - {"values", "default"})
+        if unknown:
+            raise ValueError(
+                f'{label} "thinking" has unknown field(s): {", ".join(unknown)}'
+            )
+        values = thinking.get("values")
+        if not isinstance(values, list) or not values:
+            raise ValueError(f'{label} "thinking.values" must be a non-empty array')
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f'{label} "thinking.values" must contain non-empty strings'
+                )
+        if len(set(values)) != len(values):
+            raise ValueError(f'{label} "thinking.values" must not contain duplicates')
+        default = thinking.get("default")
+        if default is not None and (
+            not isinstance(default, str) or default not in values
+        ):
+            raise ValueError(
+                f'{label} "thinking.default" must be one of "thinking.values"'
+            )
+    max_tokens = model.get("max_tokens")
+    if max_tokens is not None:
+        if (
+            isinstance(max_tokens, bool)
+            or not isinstance(max_tokens, int)
+            or max_tokens <= 0
+        ):
+            raise ValueError(f'{label} "max_tokens" must be a positive integer')
 
 
 def load_config():
@@ -1175,6 +1224,7 @@ class Server:
             names.add(name)
             if not isinstance(model.get("params", {}), dict):
                 raise ValueError(f'model "{name}" params must be a JSON object')
+            _validate_model_metadata(model, f'model "{name}"')
             try:
                 _, _, engine_type = validator._resolve_engine(model)
                 if engine_type != "strata" and not model.get("path"):
@@ -1228,12 +1278,32 @@ class Server:
             ctx = int(ctx)
         except (TypeError, ValueError):
             ctx = 4096
-        return web.json_response({
+        # Optional per-model max output tokens, reported with Ollama's
+        # Modelfile vocabulary (num_predict).
+        parameters = f"num_ctx {ctx}"
+        max_tokens = model.get("max_tokens")
+        if (
+            isinstance(max_tokens, int)
+            and not isinstance(max_tokens, bool)
+            and max_tokens > 0
+        ):
+            parameters += f"\nnum_predict {max_tokens}"
+        payload = {
             "model_info": {"llama.context_length": ctx},
-            "parameters": f"num_ctx {ctx}",
+            "parameters": parameters,
             "model": {"name": model["name"]},
             "capabilities": self._capabilities(model),
-        })
+        }
+        # Forward the optional Ollama-standard "thinking" object. Tolerate
+        # hand-edited models.json: only forward it when values is a list.
+        thinking = model.get("thinking")
+        if (
+            isinstance(thinking, dict)
+            and isinstance(thinking.get("values"), list)
+            and thinking["values"]
+        ):
+            payload["thinking"] = thinking
+        return web.json_response(payload)
 
     @staticmethod
     def _capabilities(model):

@@ -247,6 +247,22 @@ An array of model definitions. Each `params` entry is passed to the selected eng
 
 The context length reported via `/api/show` comes from `context_length`, then `params.ctx-size`, then `params.max-context`, with a fallback of `4096`.
 
+Two optional metadata fields are reported by `/api/show` using Ollama's standard shapes, so clients can configure a model without per-client overrides:
+
+- `thinking` — Ollama's thinking object: `{"values": [...], "default": "..."}` with model-defined level names (as in Ollama). `default` is optional and must be one of `values`.
+- `max_tokens` — positive integer, reported as the Modelfile `num_predict` parameter in the `parameters` string (Ollama has no dedicated field for max output tokens).
+
+```json
+{
+  "name": "qwen4-35b-a3b_512k",
+  "context_length": 512000,
+  "max_tokens": 512000,
+  "thinking": { "values": ["off", "low", "high", "xhigh"], "default": "off" }
+}
+```
+
+`/api/show` then reports `parameters: "num_ctx 512000\nnum_predict 512000"` and a top-level `thinking` object. Both fields are validated when saving via `/config`.
+
 Params are passed through verbatim, so they must exist in the engine build you run. If a flag was removed upstream, the process exits immediately and the proxy returns the child's own error. For example, recent llama.cpp builds replaced `--no-mmap` / `--mlock` with `--load-mode none|mlock|mmap|auto`.
 
 ## Running
