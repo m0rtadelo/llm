@@ -252,16 +252,12 @@ Two optional metadata fields are reported by `/api/show` using Ollama's standard
 - `thinking` — Ollama's thinking object: `{"values": [...], "default": "..."}` with model-defined level names (as in Ollama). `default` is optional and must be one of `values`.
 - `max_tokens` — positive integer, reported as the Modelfile `num_predict` parameter in the `parameters` string (Ollama has no dedicated field for max output tokens).
 
-```json
-{
-  "name": "qwen4-35b-a3b_512k",
-  "context_length": 512000,
-  "max_tokens": 512000,
-  "thinking": { "values": ["off", "low", "high", "xhigh"], "default": "off" }
-}
-```
+A third optional field tells the proxy how the engine consumes the client's standard OpenAI `reasoning_effort`, so any standard client works without per-family client configuration:
 
-`/api/show` then reports `parameters: "num_ctx 512000\nnum_predict 512000"` and a top-level `thinking` object. Both fields are validated when saving via `/config`.
+- absent (default) — pass-through: `reasoning_effort` reaches the engine as-is.
+- `"chat-template"` — the proxy synthesizes `chat_template_kwargs` `{"enable_thinking": <bool>, "reasoning_effort": <level|None>}` from the received `reasoning_effort` (off/false/none/... disable thinking). Applies to `/v1/chat/completions`, `/api/chat` and `/api/generate`.
+
+`/api/show` then reports `parameters: "num_ctx 512000\nnum_predict 512000"`, a top-level `thinking` object and `thinking_control` when set. All fields are validated when saving via `/config`.
 
 Params are passed through verbatim, so they must exist in the engine build you run. If a flag was removed upstream, the process exits immediately and the proxy returns the child's own error. For example, recent llama.cpp builds replaced `--no-mmap` / `--mlock` with `--load-mode none|mlock|mmap|auto`.
 

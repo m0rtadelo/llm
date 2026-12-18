@@ -1,8 +1,9 @@
 """Tests for the optional per-model metadata reported by /api/show.
 
 `thinking` mirrors Ollama's standard {"values": [...], "default": "..."}
-object; `max_tokens` is exposed as the Modelfile "num_predict" parameter.
-Both are declared in models.json, validated by the /config API, and passed
+object; `max_tokens` is exposed as the Modelfile "num_predict" parameter;
+`thinking_control` tells the proxy how the engine consumes reasoning_effort.
+All are declared in models.json, validated by the /config API, and passed
 through /api/show so clients can configure a model without local overrides.
 """
 
@@ -58,6 +59,7 @@ class ApiShowMetadataTests(unittest.TestCase):
         payload = _show({"name": "m", "path": "/m.gguf"})
 
         self.assertNotIn("thinking", payload)
+        self.assertNotIn("thinking_control", payload)
         self.assertEqual(payload["parameters"], "num_ctx 4096")
 
     def test_show_ignores_malformed_thinking_from_hand_edited_config(self):
@@ -67,6 +69,17 @@ class ApiShowMetadataTests(unittest.TestCase):
             with self.subTest(thinking=bad):
                 payload = _show({"name": "m", "path": "/m.gguf", "thinking": bad})
                 self.assertNotIn("thinking", payload)
+
+    def test_show_passes_through_thinking_control(self):
+        payload = _show({"name": "m", "path": "/m.gguf", "thinking_control": "chat-template"})
+
+        self.assertEqual(payload["thinking_control"], "chat-template")
+
+    def test_show_ignores_invalid_thinking_control_from_hand_edited_config(self):
+        for bad in ("vibes", 1, ["chat-template"]):
+            with self.subTest(thinking_control=bad):
+                payload = _show({"name": "m", "path": "/m.gguf", "thinking_control": bad})
+                self.assertNotIn("thinking_control", payload)
 
     def test_show_ignores_invalid_max_tokens_from_hand_edited_config(self):
         for bad in (0, -1, 1.5, "4096", True):
@@ -148,6 +161,22 @@ class ConfigValidationMetadataTests(unittest.TestCase):
                 status, payload, _ = self._post(models)
                 self.assertEqual(status, 400)
                 self.assertIn("max_tokens", payload["error"])
+
+    def test_valid_thinking_control_is_accepted(self):
+        models = [{"name": "m", "path": "/m.gguf", "thinking_control": "chat-template"}]
+
+        status, _, saved = self._post(models)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(saved[0]["thinking_control"], "chat-template")
+
+    def test_invalid_thinking_control_is_rejected(self):
+        for bad in ("vibes", 1, ["chat-template"]):
+            with self.subTest(thinking_control=bad):
+                models = [{"name": "m", "path": "/m.gguf", "thinking_control": bad}]
+                status, payload, _ = self._post(models)
+                self.assertEqual(status, 400)
+                self.assertIn("thinking_control", payload["error"])
 
 
 if __name__ == "__main__":

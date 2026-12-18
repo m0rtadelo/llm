@@ -61,6 +61,38 @@ DEFAULT_CONFIG = {
 # and reported by /api/show using Ollama's standard shapes:
 #   "thinking"   -> {"values": [...], "default": "..."} (Ollama's thinking object)
 #   "max_tokens" -> exposed as the Modelfile "num_predict" parameter
+# "thinking_control" tells the proxy how the engine consumes the client's
+# standard OpenAI reasoning_effort:
+#   absent        -> pass-through: reasoning_effort goes to the engine as-is
+#   "chat-template" -> the proxy synthesizes chat_template_kwargs
+#                    {"enable_thinking": <bool>, "reasoning_effort": <level|None>}
+#                    from the received reasoning_effort (off/false/none/...
+#                    disable thinking; other level names pass through).
+THINKING_CONTROL_MODES = ("chat-template",)
+
+
+def _normalize_thinking_control(model, body):
+    """Translate the client's standard OpenAI reasoning_effort into the wire
+    format the model's engine expects, mutating `body` in place.
+
+    No-op when the model declares no thinking_control: the client already
+    uses the engine's native format. With "chat-template", an incoming
+    reasoning_effort becomes chat_template_kwargs {enable_thinking, reasoning_effort}.
+    """
+    if (model or {}).get("thinking_control") != "chat-template":
+        return body
+    effort = body.pop("reasoning_effort", None)
+    if effort is None:
+        return body
+    kwargs = dict(body.get("chat_template_kwargs") or {})
+    level = str(effort).strip().lower()
+    if level in _THINK_OFF_LEVELS:
+        kwargs["enable_thinking"] = False
+    else:
+        kwargs["enable_thinking"] = True
+        kwargs["reasoning_effort"] = level
+    body["chat_template_kwargs"] = kwargs
+    return body
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -333,6 +365,11 @@ def _validate_model_metadata(model, label):
             or max_tokens <= 0
         ):
             raise ValueError(f'{label} "max_tokens" must be a positive integer')
+    thinking_control = model.get("thinking_control")
+    if thinking_control is not None and thinking_control not in THINKING_CONTROL_MODES:
+        raise ValueError(
+            f'{label} "thinking_control" must be one of: {", ".join(THINKING_CONTROL_MODES)}'
+        )
 
 
 def load_config():
@@ -1303,6 +1340,9 @@ class Server:
             and thinking["values"]
         ):
             payload["thinking"] = thinking
+        thinking_control = model.get("thinking_control")
+        if thinking_control in THINKING_CONTROL_MODES:
+            payload["thinking_control"] = thinking_control
         return web.json_response(payload)
 
     @staticmethod
@@ -1697,6 +1737,8 @@ class Server:
 
     async def handle_v1_chat(self, request):
         body = await request.json()
+        model = self.mp.find_model(body.get("model", ""))
+        _normalize_thinking_control(model, body)
         return await self._proxy(request, body, "/v1/chat/completions")
 
     async def _call_upstream(self, sess, url, body):
@@ -1724,6 +1766,7 @@ class Server:
 
             url = f"http://127.0.0.1:{port}/v1/chat/completions"
             openai_body = ollama_chat_body_to_openai(body)
+            _normalize_thinking_control(self.mp.find_model(model_name), openai_body)
 
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=None, sock_connect=15)
@@ -1771,6 +1814,7 @@ class Server:
                 "stream": stream,
             }
             _add_ollama_controls(body, openai_body)
+            _normalize_thinking_control(self.mp.find_model(model_name), openai_body)
 
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=None, sock_connect=15)

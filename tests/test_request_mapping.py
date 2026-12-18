@@ -1,7 +1,8 @@
 """Tests for the Ollama -> OpenAI request mapping.
 
 Covers `_add_ollama_controls` (think / chat_template_kwargs / options
-forwarding) and the small helpers used by the request handlers.
+forwarding), `_normalize_thinking_control` (per-model reasoning_effort wire
+format) and the small helpers used by the request handlers.
 """
 
 import socket
@@ -139,6 +140,71 @@ class OllamaControlsTests(unittest.TestCase):
         self.assertEqual(out["temperature"], 0.2)
         self.assertEqual(out["max_tokens"], 64)
         self.assertTrue(out["stream"])
+
+
+class ThinkingControlTests(unittest.TestCase):
+    """Tests for `_normalize_thinking_control` (standard reasoning_effort -> engine wire format)."""
+
+    def test_no_control_mode_is_passthrough(self):
+        body = {"reasoning_effort": "high"}
+        out = llm._normalize_thinking_control({"name": "m"}, body)
+        self.assertEqual(out, {"reasoning_effort": "high"})
+
+    def test_missing_model_is_passthrough(self):
+        body = {"reasoning_effort": "high"}
+        out = llm._normalize_thinking_control(None, body)
+        self.assertEqual(out, {"reasoning_effort": "high"})
+
+    def test_unknown_control_mode_is_passthrough(self):
+        body = {"reasoning_effort": "high"}
+        out = llm._normalize_thinking_control({"thinking_control": "vibes"}, body)
+        self.assertEqual(out, {"reasoning_effort": "high"})
+
+    def test_off_level_disables_thinking(self):
+        for level in ("off", "Off", "none", "false", ""):
+            with self.subTest(level=level):
+                body = {"reasoning_effort": level}
+                out = llm._normalize_thinking_control(
+                    {"thinking_control": "chat-template"}, body
+                )
+                self.assertEqual(
+                    out["chat_template_kwargs"], {"enable_thinking": False}
+                )
+                self.assertNotIn("reasoning_effort", out)
+
+    def test_effort_level_sets_enabled_and_effort(self):
+        body = {"reasoning_effort": "High"}
+        out = llm._normalize_thinking_control(
+            {"thinking_control": "chat-template"}, body
+        )
+        self.assertEqual(
+            out["chat_template_kwargs"],
+            {"enable_thinking": True, "reasoning_effort": "high"},
+        )
+
+    def test_no_reasoning_effort_is_noop(self):
+        body = {"messages": []}
+        out = llm._normalize_thinking_control(
+            {"thinking_control": "chat-template"}, body
+        )
+        self.assertNotIn("chat_template_kwargs", out)
+
+    def test_merges_into_existing_chat_template_kwargs(self):
+        body = {
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"preserve_thinking": True},
+        }
+        out = llm._normalize_thinking_control(
+            {"thinking_control": "chat-template"}, body
+        )
+        self.assertEqual(
+            out["chat_template_kwargs"],
+            {
+                "preserve_thinking": True,
+                "enable_thinking": True,
+                "reasoning_effort": "high",
+            },
+        )
 
 
 class HelperTests(unittest.TestCase):
