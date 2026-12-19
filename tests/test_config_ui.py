@@ -38,7 +38,7 @@ class ConfigUiTests(unittest.TestCase):
                 json.dumps(models), encoding="utf-8"
             )
             (config_dir / "config.json").write_text(
-                json.dumps({"port": 11434, "engines": engines}),
+                json.dumps({"port": 9999, "engines": engines}),
                 encoding="utf-8",
             )
 
@@ -59,7 +59,7 @@ class ConfigUiTests(unittest.TestCase):
         config = {
             "llama-server": "llama-server",
             "llama-params": [],
-            "port": 11434,
+            "port": 9999,
             "engines": {"old": {"server": "old-engine"}},
         }
         models = [{"name": "new-model", "path": "/models/new.gguf"}]

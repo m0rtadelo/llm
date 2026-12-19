@@ -94,7 +94,7 @@ class ConfigValidationMetadataTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             config_dir = Path(temp_dir)
             (config_dir / "config.json").write_text(
-                json.dumps({"port": 11434}), encoding="utf-8"
+                json.dumps({"port": 9999}), encoding="utf-8"
             )
             with patch.object(llm, "CONFIG_DIR", config_dir):
                 async def post():

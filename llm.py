@@ -34,7 +34,7 @@ VERSION = "0.1.0"
 DEFAULT_CONFIG = {
     "llama-server": "llama-server",
     "llama-params": [],
-    "port": 11434,
+    "port": 9999,
     "host": "0.0.0.0",
     "idle_timeout": 600,
     "load_timeout": 300,
