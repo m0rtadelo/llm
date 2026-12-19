@@ -2,16 +2,17 @@
 
 ## Project status
 
-Built and smoke-tested on macOS (server + menu bar app). Ready to deploy on Windows. Single-file server (`llm.py`).
+Single-file server (`llm.py`), deployed and smoke-tested on macOS and Windows;
+cross-platform by design (POSIX process-group kill / Windows `taskkill`).
 
 ## Target
 
-- **OS**: macOS and Windows (cross-platform)
+- **OS**: macOS, Linux and Windows (cross-platform)
 - **Single script**: `llm.py` (the server)
-- **Wrappers**:
+- **Wrappers** (portable; no hardcoded personal paths):
   - Windows: `%USERPROFILE%\llm.bat` calling `llm.py`
-  - macOS/Linux: `llm` shell script (activates `.venv`, runs `~/.config/llm/llm.py`)
-- **macOS extras**: `llm_tray.py` (rumps menu bar app), `llm.app` / `llm_service.app` bundles
+  - macOS/Linux: `llm` shell script (activates `.venv` when present — override with `LLM_VENV` — and runs `~/.config/llm/llm.py`)
+- **macOS extras**: `llm_tray.py` (rumps menu bar app), `llm.app` / `llm_service.app` bundles. Bundles resolve the repo relative to themselves (override with `LLM_HOME`) and optionally prepend `LLM_LLAMA_BIN` to `PATH`.
 - **Config dir**: `~/.config/llm/` (macOS/Linux) or `%USERPROFILE%\.config\llm\` (Windows)
   - `config.json` — server options (port, host, idle_timeout, load_timeout, llama_log_level, max_body_size, `monitor_allow_control`, `monitor_keepalive`, default `llama-server` binary and `llama-params`, `kill_processes` (processes killed before spawning an engine to free memory, e.g. `["steam"]`), plus named `engines` each with `server`, optional `type` (`llamacpp` default, `basalt` or `strata`) and `params`). Set `host` to `"0.0.0.0"` to accept remote connections; `"127.0.0.1"` for local-only.
   - `models.json` — array of model definitions, each with `name`, `path` (optional for Strata models), `params` (engine CLI flags per model), optional `context_length` (reported by `/api/show`), optional `capabilities` (e.g. `["thinking", "vision"]`; otherwise inferred from `params` — `--mmproj`/`vision` for vision, `reasoning: "off"` disables thinking), optional metadata reported by `/api/show` — `thinking` (`{"values": [...], "default": "..."}`, Ollama shape) and `max_tokens` (positive integer, reported as Modelfile `num_predict`) — plus optional `thinking_control` (`"chat-template"` or absent; tells the proxy how to translate the client's standard OpenAI `reasoning_effort` into the engine's wire format), and an optional `engine` naming an entry from `config.json → engines` (falls back to the default engine)

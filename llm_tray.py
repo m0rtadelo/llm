@@ -13,7 +13,9 @@ import rumps
 
 CONFIG_DIR = Path.home() / ".config" / "llm"
 LLM_PY = CONFIG_DIR / "llm.py"
-LLAMA_BIN = Path.home() / "Projects" / "m0rtadelo" / "llama.cpp" / "build" / "bin"
+# Optional directory prepended to PATH so the server finds llama-server.
+# Set LLM_LLAMA_BIN in the environment; empty means "use PATH as-is".
+LLAMA_BIN = os.environ.get("LLM_LLAMA_BIN", "")
 
 
 def _find_icon():
@@ -68,7 +70,8 @@ class LLMTray(rumps.App):
             rumps.alert("Error", f"llm.py not found at {LLM_PY}\nRun setup first.")
             return
         env = os.environ.copy()
-        env["PATH"] = f"{LLAMA_BIN}:{env.get('PATH', '')}"
+        if LLAMA_BIN:
+            env["PATH"] = f"{LLAMA_BIN}:{env.get('PATH', '')}"
         try:
             self.server_process = subprocess.Popen(
                 [str(self.venv_python), str(LLM_PY), "serve"],

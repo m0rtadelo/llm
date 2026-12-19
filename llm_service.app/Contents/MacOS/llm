@@ -1,4 +1,17 @@
 #!/usr/bin/env bash
-export PATH="/Users/ricard/Projects/m0rtadelo/llama.cpp/build/bin:$PATH"
-source /Users/ricard/Projects/m0rtadelo/llm/.venv/bin/activate
-exec python3 /Users/ricard/Projects/m0rtadelo/llm/llm_tray.py
+# llm_service.app launcher: starts the menu bar app (llm_tray.py) from the
+# repo this bundle lives in; override with LLM_HOME.
+# Optional: LLM_LLAMA_BIN — directory prepended to PATH (llama-server).
+set -e
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$DIR/../../.." && pwd)"
+LLM_HOME="${LLM_HOME:-$REPO}"
+LLM_LLAMA_BIN="${LLM_LLAMA_BIN:-}"
+if [ -n "$LLM_LLAMA_BIN" ] && [ -d "$LLM_LLAMA_BIN" ]; then
+	export PATH="$LLM_LLAMA_BIN:$PATH"
+fi
+if [ -f "$LLM_HOME/.venv/bin/activate" ]; then
+	# shellcheck disable=SC1091
+	source "$LLM_HOME/.venv/bin/activate"
+fi
+exec python3 "$LLM_HOME/llm_tray.py"
