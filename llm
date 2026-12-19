@@ -1,3 +1,12 @@
 #!/usr/bin/env bash
-source /Users/ricard/Projects/m0rtadelo/llm/.venv/bin/activate
+# llm — macOS/Linux wrapper: activates the project virtualenv (if present)
+# and runs the deployed server script from ~/.config/llm/llm.py.
+# Set LLM_VENV to point at a virtualenv outside this repo.
+set -e
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VENV="${LLM_VENV:-$DIR/.venv}"
+if [ -f "$VENV/bin/activate" ]; then
+	# shellcheck disable=SC1091
+	source "$VENV/bin/activate"
+fi
 exec python3 "$HOME/.config/llm/llm.py" "$@"
