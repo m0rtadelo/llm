@@ -30,6 +30,7 @@ from aiohttp.client_exceptions import ClientConnectionResetError
 logger = logging.getLogger("llm")
 
 CONFIG_DIR = Path.home() / ".config" / "llm"
+VERSION = "0.1.0"
 DEFAULT_CONFIG = {
     "llama-server": "llama-server",
     "llama-params": [],
@@ -1275,7 +1276,7 @@ class Server:
         return config
 
     async def handle_api_version(self, request):
-        return web.json_response({"version": "0.1.0"})
+        return web.json_response({"version": VERSION})
 
     async def handle_v1_models(self, request):
         data = [

@@ -307,7 +307,7 @@ Options:
 ### Wrappers
 
 - **Windows** — [llm.bat](llm.bat) calls the script from `%USERPROFILE%\.config\llm\llm.py`. Place it at `%USERPROFILE%\llm.bat` and run `llm serve`.
-- **macOS/Linux** — the [llm](llm) shell script activates the project virtualenv and runs the script from `~/.config/llm/llm.py`.
+- **macOS/Linux** — the [llm](llm) shell script activates the project virtualenv (override with `LLM_VENV`) and runs the script from `~/.config/llm/llm.py`.
 
 ### macOS menu bar app
 
@@ -316,7 +316,7 @@ Options:
 - `llm_service.app` — launches the tray app ([llm_tray.py](llm_tray.py)).
 - `llm.app` — launches the server directly (`llm.py serve`).
 
-Both bundles prepend the llama.cpp build directory to `PATH` and activate the project virtualenv before starting. Adjust the paths inside `Contents/MacOS/llm` for your machine.
+Both bundles resolve the repo relative to themselves (override with `LLM_HOME`), activate its virtualenv when present, and optionally prepend `LLM_LLAMA_BIN` to `PATH` so the server finds `llama-server`.
 
 ## API reference
 
