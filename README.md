@@ -1,8 +1,38 @@
 # llm
 
-A lightweight, Ollama- and OpenAI-compatible proxy server for [llama.cpp](https://github.com/ggml-org/llama.cpp). It exposes a single endpoint (default `http://localhost:11434`) that dynamically launches a configurable engine per model, swaps models on demand, and unloads them after an idle timeout.
+A lightweight, Ollama- and OpenAI-compatible proxy and model lifecycle manager for local inference engines — [llama.cpp](https://github.com/ggml-org/llama.cpp), Basalt, Strata, or any custom build. It exposes a single endpoint (default `http://localhost:11434`) that dynamically launches a configurable engine per model, swaps models on demand, and unloads them after an idle timeout.
 
 Point any Ollama or OpenAI-compatible client (opencode, pi.dev, Continue, editors using `ollamaChat`, etc.) at it and switch between your local GGUF models without running a full Ollama installation.
+
+## Why this project
+
+Local inference tooling today forces a compromise:
+
+- **Full servers (Ollama, vLLM, LM Studio, etc.)** bundle one inference engine and dictate how models are packaged and loaded. Fine for standard GGUF/Safetensors setups, but they cannot orchestrate *heterogeneous* engines — custom llama.cpp builds with experimental features (MTP, ternary quantization), NVFP4 pack formats, or speculative-decoding runtimes — and they keep models resident in VRAM whether you need them or not.
+- **Raw engine servers (plain `llama-server`)** give you full control but no lifecycle: you spawn, port-manage, swap and kill processes by hand every time you change models, and every client must know each engine's native API and flags.
+
+`llm` sits between the two. It is a **model lifecycle manager behind a standard API**: one URL that speaks both Ollama and OpenAI, per-model engine selection (llama.cpp, Basalt, Strata, or any custom build), on-demand spawn on swap, and automatic unload on idle so VRAM is only spent on the model actually in use. The entire server is a single ~80 KB Python file with one dependency (`aiohttp`), so it is easy to audit, fork, and adapt to engines that do not exist yet.
+
+### How it compares
+
+| | `llm` | Ollama | vLLM / SGLang | LM Studio | llama-swap |
+|---|---|---|---|---|---|
+| Single-file, minimal deps | ✅ (~80 KB, aiohttp) | ❌ (Go app + models) | ❌ (heavy Python stack) | ❌ (GUI app) | ✅ (small) |
+| Ollama API | ✅ | ✅ (native) | ❌ | partial | ❌ |
+| OpenAI API | ✅ | partial | ✅ | ✅ | ❌ |
+| Multi-engine orchestration (llama.cpp + non-llama.cpp) | ✅ | ❌ (one engine) | ❌ (one engine) | ❌ (one engine) | ❌ (llama.cpp only) |
+| Custom/experimental engine builds | ✅ (any binary) | ❌ | ❌ | ❌ | ✅ (llama.cpp builds only) |
+| On-demand load + idle VRAM release | ✅ | ❌ (keep-alive model) | ❌ (always resident) | manual | ✅ |
+| Web config editor / live monitor | ✅ | ❌ | ❌ | ✅ (GUI) | ❌ |
+| Production serving features (batching, multi-GPU, metrics) | ❌ (by design) | partial | ✅ | ❌ | ❌ |
+
+The last row is the honest trade-off: `llm` is not trying to be a serving platform for concurrent production traffic. It targets the **power-user / homelab / single-workstation** scenario, where the goal is to run whatever exotic engine a model needs, on one GPU, with zero manual process management and standard client APIs.
+
+### Who is it for
+
+- Anyone with a GPU machine whose models live in formats or engines that stock tools cannot load (custom llama.cpp builds, NVFP4 packs, speculative-decoding runtimes).
+- People who want one LAN endpoint that *any* Ollama- or OpenAI-compatible client can point at, with model switching handled by the server.
+- tinkerers who want to read, patch, or extend the whole server in one sitting — one file, no build step.
 
 ## Features
 
