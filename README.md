@@ -1,6 +1,6 @@
 # llm
 
-A lightweight, Ollama- and OpenAI-compatible proxy and model lifecycle manager for local inference engines — [llama.cpp](https://github.com/ggml-org/llama.cpp), Basalt, Strata, or any custom build. It exposes a single endpoint (default `http://localhost:11434`) that dynamically launches a configurable engine per model, swaps models on demand, and unloads them after an idle timeout.
+A lightweight, Ollama- and OpenAI-compatible proxy and model lifecycle manager for local inference engines — [llama.cpp](https://github.com/ggml-org/llama.cpp), Basalt, Strata, or any custom build. It exposes a single endpoint (default `http://localhost:9999`) that dynamically launches a configurable engine per model, swaps models on demand, and unloads them after an idle timeout.
 
 Point any Ollama or OpenAI-compatible client (opencode, pi.dev, Continue, editors using `ollamaChat`, etc.) at it and switch between your local GGUF models without running a full Ollama installation.
 
@@ -85,7 +85,7 @@ The server reads its configuration from `~/.config/llm/` on both platforms:
 {
   "llama-server": "llama-server",
   "llama-params": [],
-  "port": 11434,
+  "port": 9999,
   "host": "0.0.0.0",
   "idle_timeout": 300,
   "load_timeout": 600,
@@ -101,7 +101,7 @@ The server reads its configuration from `~/.config/llm/` on both platforms:
 |---|---|
 | `llama-server` | Executable name or full path, such as `llama-server.exe` or `llama.exe` on Windows. |
 | `llama-params` | Array of string arguments inserted immediately after the executable and before the model arguments. Use `["serve"]` with `llama.exe` to launch the `serve` subcommand. |
-| `port` | Port the proxy listens on. Default `11434`. |
+| `port` | Port the proxy listens on. Default `9999`. |
 | `host` | `0.0.0.0` to accept remote connections; `127.0.0.1` for local-only. |
 | `idle_timeout` | Seconds of inactivity before the active model is unloaded. `0` disables auto-unload. |
 | `load_timeout` | Seconds to wait for the engine to report healthy after spawning. Default `600`. |
@@ -127,7 +127,7 @@ Define additional engines in `config.json` and select them per model. A named en
 {
   "llama-server": "llama-server",
   "llama-params": [],
-  "port": 11434,
+  "port": 9999,
   "host": "0.0.0.0",
   "idle_timeout": 300,
   "load_timeout": 600,
@@ -161,7 +161,7 @@ Then reference the engine by name in `models.json`:
 {
   "llama-server": "llama-server",
   "llama-params": [],
-  "port": 11434,
+  "port": 9999,
   "host": "0.0.0.0",
   "idle_timeout": 300,
   "load_timeout": 1200,
@@ -376,7 +376,7 @@ The endpoint has no authentication and exposes the engine's UI (model name, hard
 
 ## opencode integration
 
-Configure `llm` as a custom OpenAI-compatible provider in `opencode.json` using `@ai-sdk/openai-compatible` with `baseURL: http://localhost:11434/v1`. Add one entry per model under `provider.models`, then run `/models` in opencode to switch between them.
+Configure `llm` as a custom OpenAI-compatible provider in `opencode.json` using `@ai-sdk/openai-compatible` with `baseURL: http://localhost:9999/v1`. Add one entry per model under `provider.models`, then run `/models` in opencode to switch between them.
 
 ## Tests
 

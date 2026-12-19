@@ -16,7 +16,7 @@ cross-platform by design (POSIX process-group kill / Windows `taskkill`).
 - **Config dir**: `~/.config/llm/` (macOS/Linux) or `%USERPROFILE%\.config\llm\` (Windows)
   - `config.json` — server options (port, host, idle_timeout, load_timeout, llama_log_level, max_body_size, `monitor_allow_control`, `monitor_keepalive`, default `llama-server` binary and `llama-params`, `kill_processes` (processes killed before spawning an engine to free memory, e.g. `["steam"]`), plus named `engines` each with `server`, optional `type` (`llamacpp` default, `basalt` or `strata`) and `params`). Set `host` to `"0.0.0.0"` to accept remote connections; `"127.0.0.1"` for local-only.
   - `models.json` — array of model definitions, each with `name`, `path` (optional for Strata models), `params` (engine CLI flags per model), optional `context_length` (reported by `/api/show`), optional `capabilities` (e.g. `["thinking", "vision"]`; otherwise inferred from `params` — `--mmproj`/`vision` for vision, `reasoning: "off"` disables thinking), optional metadata reported by `/api/show` — `thinking` (`{"values": [...], "default": "..."}`, Ollama shape) and `max_tokens` (positive integer, reported as Modelfile `num_predict`) — plus optional `thinking_control` (`"chat-template"` or absent; tells the proxy how to translate the client's standard OpenAI `reasoning_effort` into the engine's wire format), and an optional `engine` naming an entry from `config.json → engines` (falls back to the default engine)
-- **Port**: 11434
+- **Port**: 9999
 - **Dependencies**: Python 3.10+, `pip install aiohttp`; macOS menu bar app also needs `rumps`
 
 ## Architecture
@@ -59,4 +59,4 @@ Use `pathlib.Path.home() / ".config" / "llm"` for cross-platform config path res
 
 ## opencode integration
 
-Configured as a custom OpenAI-compatible provider in `opencode.json` using `@ai-sdk/openai-compatible` with `baseURL: http://localhost:11434/v1`. Each model in `models.json` gets its own entry under `provider.models`. Run `/models` in opencode to switch between them.
+Configured as a custom OpenAI-compatible provider in `opencode.json` using `@ai-sdk/openai-compatible` with `baseURL: http://localhost:9999/v1`. Each model in `models.json` gets its own entry under `provider.models`. Run `/models` in opencode to switch between them.

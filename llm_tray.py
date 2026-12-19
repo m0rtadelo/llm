@@ -54,10 +54,10 @@ class LLMTray(rumps.App):
             cf = CONFIG_DIR / "config.json"
             if cf.exists():
                 with open(cf) as f:
-                    return json.load(f).get("port", 11434)
+                    return json.load(f).get("port", 9999)
         except Exception:
             pass
-        return 11434
+        return 9999
 
     def toggle(self, _):
         if self.server_process and self.server_process.poll() is None:
